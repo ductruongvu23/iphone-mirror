@@ -284,9 +284,36 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
     func connect() {
         closedByUser = false
         state = .connecting
-        candidates = host.candidates(onWiFi: onWiFi)
-        attempt = 0
-        open()
+        let all = host.candidates(onWiFi: onWiFi)
+        Self.firstReachable(all) { [weak self] best in  // địa chỉ thông trước được thử trước, còn lại làm dự phòng
+            guard let self, !self.closedByUser else { return }
+            self.candidates = best.map { b in [b] + all.filter { $0 != b } } ?? all
+            self.attempt = 0
+            self.open()
+        }
+    }
+
+    /// Mở TCP tới mọi địa chỉ cùng lúc, trả địa chỉ thông đầu tiên (nil nếu hết giờ). Thử lần lượt thì ở ngoài, địa chỉ
+    /// LAN cũ và IP công khai chưa mở cổng mỗi cái chiếm vài giây, còn Tailscale lần đầu cần vài giây bắt tay WireGuard
+    /// (có khi qua relay) nên hay bị bỏ trước khi kịp thông.
+    static func firstReachable(_ addrs: [String], timeout: Double = 10, done: @escaping (String?) -> Void) {
+        var finished = false
+        var conns: [NWConnection] = []
+        let finish: (String?) -> Void = { a in
+            guard !finished else { return }
+            finished = true
+            conns.forEach { $0.cancel() }
+            done(a)
+        }
+        for a in addrs {
+            guard let (h, p) = UDPVideo.split(a), let port = NWEndpoint.Port(rawValue: p) else { continue }
+            let c = NWConnection(host: NWEndpoint.Host(h), port: port, using: .tcp)
+            c.stateUpdateHandler = { if case .ready = $0 { finish(a) } }
+            conns.append(c)
+            c.start(queue: .main)
+        }
+        if conns.isEmpty { return finish(nil) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { finish(nil) }
     }
 
     /// Mở kết nối tới địa chỉ thứ `attempt`; thất bại thì closed() chuyển sang địa chỉ kế tiếp.
