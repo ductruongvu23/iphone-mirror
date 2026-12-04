@@ -73,7 +73,12 @@ final class StreamUIView: UIView, UIKeyInput {
         setGyro(gyro)
     }
 
-    private func home(_ i: Int) -> CGPoint { CGPoint(x: CGFloat(keys[i].x) * bounds.width, y: CGFloat(keys[i].y) * bounds.height) }
+    /// Dải đen hai bên đang chứa thông số và nút (SideRails): keymap trải trong phần hình ở giữa để không đè lên chúng.
+    var inset: CGFloat = 0 {
+        didSet { if inset != oldValue && stickOrigin.isEmpty { for i in caps.indices { caps[i].center = home(i) } } }
+    }
+    private var keyWidth: CGFloat { max(1, bounds.width - 2 * inset) }
+    private func home(_ i: Int) -> CGPoint { CGPoint(x: inset + CGFloat(keys[i].x) * keyWidth, y: CGFloat(keys[i].y) * bounds.height) }
 
     /// Nút thường xét trước (kể cả nằm trong vùng cần), rồi tới vùng cần. Cần nổi nhận ngón trong bán kính gấp 2,2 lần đế.
     private func control(at p: CGPoint) -> Int? {
@@ -152,7 +157,7 @@ final class StreamUIView: UIView, UIKeyInput {
                     let s = dragStart[t] ?? p
                     if hypot(p.x - s.x, p.y - s.y) > 8 { dragMoved.insert(t) }
                     guard dragMoved.contains(t) else { continue }
-                    keys[i].x = Double(min(max((p.x / bounds.width * 100).rounded() / 100, 0), 1))  // bám lưới 1% cho dễ thẳng hàng
+                    keys[i].x = Double(min(max(((p.x - inset) / keyWidth * 100).rounded() / 100, 0), 1))  // bám lưới 1% cho dễ thẳng hàng
                     keys[i].y = Double(min(max((p.y / bounds.height * 100).rounded() / 100, 0), 1))
                     caps[i].center = home(i)
                 } else if keys[i].isStick {
@@ -452,6 +457,7 @@ final class KeyCap: UIView {
 
 struct StreamCanvas: UIViewRepresentable {
     @ObservedObject var session: Session
+    var inset: CGFloat = 0
 
     func makeUIView(context: Context) -> StreamUIView {
         let v = StreamUIView(session: session)
@@ -462,6 +468,7 @@ struct StreamCanvas: UIViewRepresentable {
     func updateUIView(_ v: StreamUIView, context: Context) {
         v.apply(keymap: session.keymap, editing: session.editing, hidden: session.keysHidden, fade: session.keyFade,
                 gyro: session.gyro)
+        v.inset = inset
     }
 }
 
@@ -495,7 +502,7 @@ struct StreamView: View {
                         pass = ""
                     } cancel: { close() }
                 }
-            StreamCanvas(session: session).ignoresSafeArea()
+            StreamCanvas(session: session, inset: bar).ignoresSafeArea()
                 .sheet(isPresented: $pickPhotos) { PhotoPicker { session.send(files: $0) }.ignoresSafeArea() }
             // Giữa mép trên để trống (các mẫu keymap chừa chỗ): một nút nhỏ mở bảng, hoặc thanh sửa keymap
             if bar > 0 && !session.editing && !panel {
