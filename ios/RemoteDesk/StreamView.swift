@@ -1169,11 +1169,10 @@ struct SideRails: View {
 
     private func stat(_ v: String, _ unit: String) -> some View {
         VStack(spacing: 0) {
-            Text(v).font(.text(15, .semibold).monospacedDigit()).foregroundStyle(.white)
-            Text(unit).font(.text(9)).foregroundStyle(.white.opacity(0.6))
+            Text(v).font(.text(15, .semibold).monospacedDigit()).foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.5)
+            Text(unit).font(.text(9)).foregroundStyle(.white.opacity(0.6)).lineLimit(1).minimumScaleFactor(0.5)
         }
-        .lineLimit(1)
-        .minimumScaleFactor(0.6)
+        .frame(maxWidth: .infinity)
     }
 
     static func icon(_ network: String) -> String {
