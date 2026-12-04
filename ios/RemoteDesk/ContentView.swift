@@ -109,7 +109,6 @@ struct ContentView: View {
                     Text("iPhone, iPad khác đã jailbreak và bật TrollVNC, cùng mạng Wi‑Fi. Nút Home, bàn phím và nút nguồn ở nút nhỏ giữa mép trên.")
                 }
             }
-        }
             Section {
                 LabeledRow("Phiên bản", value: AppUpdate.current)
                 if newVersion == nil {
