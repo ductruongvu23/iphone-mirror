@@ -13,3 +13,10 @@ __pycache__/
 mac/build/
 # Bản sao lưu tạm
 *_before_diag.py
+
+# Ghi chép làm việc với Claude/Gemini (riêng tư, chỉ để trên máy)
+CLAUDE.md
+GEMINI.md
+AGENTS.md
+control_panel_gemini_v1.py
+.claude/
