@@ -117,7 +117,7 @@ class MainActivity : Activity() {
         }.apply { text = status(s.serviceName, true) })
     }
 
-    private fun pads() = InputDevice.getDeviceIds().mapNotNull { InputDevice.getDevice(it) }
+    private fun pads() = InputDevice.getDeviceIds().toList().mapNotNull { InputDevice.getDevice(it) }
         .filter { it.supportsSource(InputDevice.SOURCE_GAMEPAD) || it.supportsSource(InputDevice.SOURCE_JOYSTICK) }
 
     private fun showPad() {
