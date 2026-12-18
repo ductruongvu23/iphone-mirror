@@ -54,7 +54,7 @@
   <button id="bKbd">⌨︎</button>
   <button id="bEdit">Keymap</button>
   <button id="bAdd" hidden>＋</button>
-  <button id="bHide">▴</button>
+  <button id="bHide">Ẩn phím</button>
 </div>
 <div id="hud"></div>
 <textarea id="kbd" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
@@ -297,7 +297,7 @@ $('#bEdit').onclick = () => {
   if (!editing) saveKeymap();
 };
 $('#bAdd').onclick = () => editKey(keymap.length);
-$('#bHide').onclick = () => { keysEl.hidden = !keysEl.hidden; $('#bHide').textContent = keysEl.hidden ? '▾' : '▴'; };
+$('#bHide').onclick = () => { keysEl.hidden = !keysEl.hidden; $('#bHide').textContent = keysEl.hidden ? "Hiện phím" : "Ẩn phím"; };
 const kbd = $('#kbd');
 $('#bKbd').onclick = () => kbd.focus();
 kbd.addEventListener('beforeinput', e => {
