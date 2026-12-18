@@ -4130,7 +4130,9 @@ static void vnc_dialog() {
                                   ID_ACC_EDIT + i, F_BODY, R_INK, R_CANVAS, g_dlg));
         SendMessageW(g_dlg_edits.back(), EM_LIMITTEXT, i ? 8 : 253, 0);  // VNC chỉ dùng 8 ký tự đầu của mật khẩu
     }
-    SetWindowTextW(g_dlg_edits[0], wide(found.empty() ? g_vnc_addr : found).c_str());  // IP iPhone hay đổi: ưu tiên chỗ vừa thấy
+    // IP iPhone hay đổi nên ưu tiên chỗ vừa thấy, nhưng máy VNC khác (Mac, PC) không được đè địa chỉ iPhone đã lưu
+    bool troll = name.find("TrollVNC") != string::npos;
+    SetWindowTextW(g_dlg_edits[0], wide(!found.empty() && (troll || g_vnc_addr.empty()) ? found : g_vnc_addr).c_str());
     SetWindowTextW(g_dlg_edits[1], wide(g_vnc_pass).c_str());
     h_dlgerr = label(L"", 28, 290, 304, 20, F_SMALL, R_ORANGE, R_CANVAS, SS_LEFT, g_dlg);
     ctl(L"BUTTON", L"Huỷ", WS_TABSTOP | BS_OWNERDRAW, 152, 326, 84, 34, ID_ACC_CANCEL, F_SMALL, R_INK, R_CANVAS, g_dlg);
