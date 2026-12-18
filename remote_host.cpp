@@ -3306,8 +3306,11 @@ static LRESULT ctl_color(WPARAM wp, LPARAM lp) {  // chữ tĩnh, ô nhập: mà
     return 0;
 }
 // Một hàng trên thẻ: tên ở trái, các phân đoạn khít nhau trên một rãnh ở phải.
+static HWND g_segtitle[6];              // nhãn hàng phân đoạn: ghi giá trị lẻ khi không nút nào sáng
+static const wchar_t* g_segname[6];
 static void segmented(int grp, const wchar_t* title, std::initializer_list<const wchar_t*> items, int row_y, int w) {
-    label(title, X0 + 20, row_y + 18, 220, 20, F_BODY, R_INK, R_CARD);
+    g_segname[grp] = title;
+    g_segtitle[grp] = label(title, X0 + 20, row_y + 18, 220, 20, F_BODY, R_INK, R_CARD);
     int i = 0;
     for (auto s : items) {
         HWND h = CreateWindowExW(0, L"BUTTON", s, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, g_hwnd,
@@ -3560,6 +3563,10 @@ static void append_logs() {
 static void sync_sel() {  // mức chọn nhanh đang sáng; giá trị lẻ (chỉnh từ iPhone) thì không sáng nút nào
     g_sel[0] = pick(RES_W, 4, g_width, -1), g_sel[1] = pick(FPS_V, 4, g_fps, -1), g_sel[2] = pick(RATE_V, 5, g_mbps, -1);
     g_sel[3] = g_hevc, g_sel[4] = g_remote, g_sel[5] = g_disp;
+    int cur[3] = {g_width, g_fps, g_mbps};
+    for (int i = 0; i < 3; i++)
+        if (g_segtitle[i]) set_text(g_segtitle[i], g_sel[i] >= 0 ? std::wstring(g_segname[i])
+                                                                 : std::wstring(g_segname[i]) + L": " + std::to_wstring(cur[i]) + (i == 0 ? L"px" : L""));
 }
 static void apply_setting(int grp, int v) {  // v: giá trị (độ phân giải, fps, Mbps) hoặc 0/1
     if (grp == 0) g_width = v;
@@ -4353,6 +4360,7 @@ static void run_ui() {
     segmented(2, L"Bitrate (Mbps)", {L"5", L"10", L"20", L"30", L"50"}, 208, 300);
     segmented(3, L"Mã hoá", {L"H.264", L"HEVC"}, 264, 300);
     segmented(5, L"Màn hình phát", {L"Chính", L"Thứ 2", L"Thứ 3"}, 320, 300);
+    sync_sel();  // nhãn hàng có giá trị lẻ (nếu iPhone/TV đã chỉnh)
     label(L"Hình giật thì hạ bitrate hoặc độ phân giải. TV làm màn hình phụ: cài driver màn hình ảo có chữ ký (Virtual Display "
           L"Driver) để Windows có thêm màn hình, rồi chọn Thứ 2 ở đây hoặc trên TV.",
           X0 + 4, 390, X1 - X0 - 8, 36, F_CAPTION, R_SLATE, R_CANVAS);
