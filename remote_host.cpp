@@ -2143,6 +2143,14 @@ struct Session;
 static std::mutex g_cmu;
 static Session* g_current = nullptr;
 
+// Lần chuyển file gần nhất, hiện ngay trên trang Chuyển file (trước chỉ có trong Nhật ký)
+static std::mutex g_lastfmu;
+static std::wstring g_lastfile;
+static void last_file(const std::wstring& s) {
+    std::lock_guard g(g_lastfmu);
+    g_lastfile = s;
+}
+
 struct Session {
     Tls t;
     std::atomic<bool> stop{false}, want_key{true}, restart{false};
@@ -2402,6 +2410,7 @@ struct Session {
                 return reply("400 Bad Request", R"({"error":"incomplete"})");
             }
             logf("Đã nhận \"%s\" (%s) từ iPhone, lưu trong Tải về\\Remote Desk", name.c_str(), human(len).c_str());
+            last_file(L"Vừa nhận " + wide(name) + L" (" + wide(human(len)) + L")");
             return reply("200 OK", R"({"ok":true,"name":")" + jesc(name) + "\"}");
         }
         if (method == "GET" && path == "/file") {
@@ -2667,6 +2676,7 @@ static void offer_files(std::vector<std::wstring> paths) {
         }
         ws_send(g_current->t, 1, R"({"t":"file","id":")" + id + R"(","name":")" + jesc(o.name) + R"(","size":)" + std::to_string(o.size) + "}");
         logf("Đang gửi \"%s\" (%s) tới iPhone", o.name.c_str(), human(o.size).c_str());
+        last_file(L"Đã mời iPhone tải " + wide(o.name) + L" (" + wide(human(o.size)) + L")");
     }
 }
 
@@ -3500,8 +3510,11 @@ static void refresh_status() {
         set_off(h_pair, live);
         set_off(h_kick, !live);
         for (int i = 0; i < 4; i++) set_off(h_stat[i], !live), set_off(h_cap[i], !live);
-        set_off(h_sendhint, live);
         EnableWindow(h_send, live);
+    }
+    {
+        std::lock_guard g(g_lastfmu);
+        set_text(h_sendhint, !live ? L"Chỉ gửi được khi iPhone đang kết nối." : !g_lastfile.empty() ? g_lastfile : L"Thả file vào đây hoặc bấm Chọn file.");
     }
     int dot = live ? 2 : acc ? 1 : 0;
     if (dot != g_dot) g_dot = dot, InvalidateRect(g_hwnd, nullptr, FALSE);
