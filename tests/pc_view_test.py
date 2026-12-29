@@ -4,10 +4,11 @@ App chạy với --test: chỉ nghe 127.0.0.1, không quảng bá, cửa sổ n�
 PostMessage thẳng vào cửa sổ đó, không đụng chuột phím thật.
 Chạy: bash build_host.sh && python tests/pc_view_test.py [--shots thư_mục]
 """
-import asyncio, ctypes, ctypes.wintypes as wt, json, pathlib, shutil, subprocess, sys, tempfile, time
+import asyncio, ctypes, ctypes.wintypes as wt, functools, json, os, pathlib, shutil, struct, subprocess, sys, tempfile, time
 
 import numpy as np
-from web_client_test import COLORS, CORNERS, ROOT, FakePC, corner_xy
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from web_client_test import COLORS, CORNERS, ROOT, FakePC, corner_xy, h264_frame
 
 u, g = ctypes.windll.user32, ctypes.windll.gdi32
 u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -73,6 +74,74 @@ async def until(f, what, secs=8):
             return r
         await asyncio.sleep(0.03)
     raise AssertionError("chờ mãi không thấy: " + what)
+
+
+EXP = [1]
+for _ in range(509):
+    EXP.append(EXP[-1] << 1 ^ (0x11D if EXP[-1] & 0x80 else 0))
+LOG = {x: i for i, x in enumerate(EXP[:255])}
+MUL = np.array([[EXP[LOG[a] + LOG[b]] if a and b else 0 for b in range(256)] for a in range(256)], np.uint8)
+
+
+@functools.cache
+def shards(frame):
+    """Khung -> các khối (mảnh dữ liệu + mảnh dư, số mảnh dư): 1200 byte một mảnh, tối đa 200 mảnh một khối, dư 20%."""
+    out, blocks = [], [frame[i : i + 240000] for i in range(0, len(frame), 240000)]
+    for b, data in enumerate(blocks):
+        k = -(-len(data) // 1200)
+        m = max(1, -(-k // 5))
+        d = np.frombuffer(data.ljust(k * 1200, b"\0"), np.uint8).reshape(k, 1200)
+        par = [np.bitwise_xor.reduce([MUL[EXP[255 - LOG[(k + i) ^ j]]][d[j]] for j in range(k)]) for i in range(m)]
+        out.append(([struct.pack(">I5Bx", len(frame), b, len(blocks), i, k, m) + s.tobytes() for i, s in enumerate([*d, *par])], m))
+    return out
+
+
+class UdpPC(asyncio.DatagramProtocol):
+    """Phía gửi của đường hình UDP, viết lại từ phần mô tả giao thức chứ không dùng chung mã với remote_host.cpp, để hai bên kiểm chéo.
+
+    Mạng giả rất xấu: mỗi khối mất đúng bằng số mảnh dư, gói tới lộn xộn, trùng lặp, chen gói bị sửa. Cửa sổ vẫn phải hiện đủ hình."""
+
+    def __init__(self):
+        self.key, self.sid, self.chal = os.urandom(32), 0x9ABCDEF0, int.from_bytes(os.urandom(8), "big")
+        self.gcm, self.rng = AESGCM(self.key), np.random.default_rng(1)
+        self.seq = self.up = self.no = self.skip = 0  # skip: số khung sắp tới mất trọn
+        self.peer, self.stats, self.on = None, [0] * 4, True  # stats: mảnh nhận, mảnh dựng lại, khung mất, khung vừa giao
+
+    def connection_made(self, tr):
+        self.tr = tr
+
+    def put(self, kind, body, to):
+        self.seq += 1
+        head = struct.pack(">BxIQ", kind, self.sid, self.seq)
+        p = head + self.gcm.encrypt(struct.pack(">IQ", 1, self.seq), body, head)
+        self.tr.sendto(p, to)
+        return p
+
+    def datagram_received(self, p, addr):
+        kind, sid, seq = struct.unpack(">BxIQ", p[:14])
+        chal, *stats = struct.unpack(">Q4I", self.gcm.decrypt(struct.pack(">IQ", 2, seq), p[14:], p[:14]))
+        assert sid == self.sid and seq > self.up and kind == (4 if chal else 1), (kind, sid, seq)
+        self.up = seq
+        if chal == self.chal:
+            self.peer, self.stats = addr, stats
+        else:
+            self.put(2, struct.pack(">Q", self.chal), addr)
+
+    def send(self, frame):
+        if not self.peer or not self.on:
+            return False
+        self.no += 1
+        if self.skip:
+            self.skip -= 1
+            return True
+        for block, m in shards(frame):
+            for i in self.rng.permutation(len(block))[m:]:
+                p = self.put(3, struct.pack(">I", self.no) + block[i], self.peer)
+                if i % 5 == 0:
+                    self.tr.sendto(p, self.peer)
+                if i % 7 == 0:
+                    self.tr.sendto(p[:-1] + bytes([p[-1] ^ 1]), self.peer)
+        return True
 
 
 class App:
@@ -265,12 +334,55 @@ async def main(shots=None):
         await until(lambda: any("Đã nhận bao cao.txt" in text(h) for h in windows(app.p.pid, "Static", app.view())), "báo đã nhận")
         print("file: gửi và nhận đúng từng byte")
 
+        # tay cầm cắm vào máy này (chạy thử đọc từ pad.bin): đúng từng nút và cần; rút ra thì nhả hết
+        pad = lambda: [m for m in pc.msgs if m["t"] == "pad"]
+        (tmp / "pad.bin").write_bytes(struct.pack("<HBB4h", 0x1001, 255, 7, -32768, 123, 0, 32767))
+        await until(pad, "tay cầm")
+        (tmp / "pad.bin").write_bytes(b"")
+        await until(lambda: len(pad()) > 1, "nhả tay cầm")
+        assert pad() == [{"t": "pad", "b": 4097, "lt": 255, "rt": 7, "lx": -32768, "ly": 123, "rx": 0, "ry": 32767},
+                         dict.fromkeys(("b", "lt", "rt", "lx", "ly", "rx", "ry"), 0) | {"t": "pad"}], pad()
+        print("tay cầm: đúng")
+
         # rớt mạng thì tự nối lại bằng khoá thiết bị; PC kia ngắt thì dừng và báo
         n = len(pc.auth)
+        udp = pc.udp = (await asyncio.get_running_loop().create_datagram_endpoint(UdpPC, local_addr=("127.0.0.1", pc.port)))[1]
         await pc.socks[-1].close()
         await until(lambda: not app.video(), "báo mất kết nối")
         video = await until(app.video, "tự nối lại")
         assert len(pc.auth) == n + 1 and pc.auth[-1]["token"] == "t" * 64 and "pass" not in pc.auth[-1]
+
+        # hình qua UDP: hiện đúng dù mất 20% gói; khung TCP cũ tới trễ thì bỏ; mất trọn khung thì xin khung khoá; UDP đứt thì về TCP
+        info = lambda: " ".join(text(h) for h in windows(app.p.pid, "Static", app.view()))
+
+        def corner():  # màu ở góc vốn là đỏ
+            (w, h), img = size(video), shot(video)
+            x, y = corner_xy(w, h, 1, "R")
+            return min(COLORS, key=lambda c: abs(img[int(y), int(x)] - COLORS[c]).max())
+
+        red, yellow = pc.frame, h264_frame("YBGR")
+        await until(lambda: udp.peer, "cửa sổ trả đúng thử thách UDP")
+        pc.frame = yellow
+        await until(lambda: corner() == "Y", "hình qua UDP")
+        pc.hold = True
+        await asyncio.sleep(0.06)
+        await pc.socks[-1].send_bytes(red)
+        await asyncio.sleep(0.1)
+        assert corner() == "Y", "khung TCP tới trễ không được đè lên hình UDP"
+        pc.hold, pc.frame = False, red + b"\0\0\0\1\x0c" + b"\xff" * 300000 + b"\x80"  # khung lớn 2 khối (đệm bằng NAL rỗng)
+        await until(lambda: corner() == "R", "khung khoá lớn qua UDP")
+        await until(lambda: udp.stats[3] > 10 and "UDP" in info(), "báo cáo và nhãn UDP")
+        assert udp.stats[1] > 40 and udp.stats[2] == 0, f"mất gói trong mức dư thì không được mất khung: {udp.stats}"
+        pc.take()
+        udp.skip = 1
+        await until(lambda: any(m["t"] == "key" for m in pc.msgs), "xin khung khoá khi mất trọn khung")
+        await until(lambda: udp.stats[2] == 1, "báo mất đúng một khung")
+        udp.on, pc.frame = False, yellow
+        await until(lambda: corner() == "Y", "quay về TCP")
+        await until(lambda: "UDP" not in info(), "nhãn khi về TCP")
+        pc.frame, pc.udp = red, None
+        await until(lambda: corner() == "R", "hình qua TCP")
+        print(f"đường UDP: {udp.stats[0]} mảnh, dựng lại {udp.stats[1]} mảnh bị mất, về TCP đúng")
         ini = (tmp / "remote_settings.ini").read_text("utf-8", "replace")
         assert "name=PC-THU" in ini and "rot=1" in ini and "ttttt" not in ini and "matkhau12" not in ini, ini
         await pc.socks[-1].close(code=4001)

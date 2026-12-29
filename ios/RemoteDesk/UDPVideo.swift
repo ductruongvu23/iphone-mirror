@@ -63,9 +63,6 @@ final class UDPVideo {
         }
     }
 
-    /// PC quay về gửi hình qua TCP: bỏ các khung UDP dở dang, lần sau giải lại từ khung khoá.
-    func reset() { queue.async { self.assembler.reset() } }
-
     private func tick() {
         ticks += 1
         let flowing = CACurrentMediaTime() - lastVideo < 1
@@ -107,9 +104,7 @@ final class UDPVideo {
                 sendFeedback(.feedback)
             }
         case .video:
-            let now = CACurrentMediaTime()
-            if now - lastVideo > 1 { assembler.reset() }  // PC vừa gửi qua TCP một lúc: giải lại từ khung khoá
-            lastVideo = now
+            lastVideo = CACurrentMediaTime()
             assembler.add(body, now: lastVideo, deliver: { onFrame?($0) }, needKey: { onNeedKey?() })
         default:
             break
@@ -175,12 +170,6 @@ final class FrameAssembler {
     private var waitKey = true, askedAt = 0.0
     private(set) var received = 0, fixed = 0, lost = 0
     private(set) var last: UInt32 = 0
-
-    func reset() {
-        frames.removeAll()
-        next = nil
-        waitKey = true
-    }
 
     /// Chờ khung khoá quá 0,5 giây thì xin lại.
     func waitingKey(now: Double) -> Bool {

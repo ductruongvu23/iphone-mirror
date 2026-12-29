@@ -798,7 +798,7 @@ struct ControlPanel: View {
         Button(action: action) {
             VStack(spacing: 5) {
                 Image(systemName: icon).font(.system(size: 17, weight: .medium))
-                Text(title).font(.text(11, .medium)).lineLimit(1).minimumScaleFactor(0.75)
+                Text(title).font(.text(11, .medium)).lineLimit(1).minimumScaleFactor(0.75).padding(.horizontal, 4)
             }
             .foregroundStyle(tint)
             .frame(maxWidth: .infinity, minHeight: 58)

@@ -24,9 +24,9 @@ def tone(k):
     return b"\x04" + np.stack([n, -n], 1).astype("<i2").tobytes()
 
 
-def h264_frame():
+def h264_frame(order="RGBY"):
     img = np.full((H, W, 3), 128, np.uint8)
-    for c, (y, x) in zip("RGBY", ((0, 0), (0, 1), (1, 0), (1, 1))):
+    for c, (y, x) in zip(order, ((0, 0), (0, 1), (1, 0), (1, 1))):
         img[y * (H - 90) : y * (H - 90) + 90, x * (W - 160) : x * (W - 160) + 160] = COLORS[c]
     enc = av.CodecContext.create("libx264", "w")
     enc.width, enc.height, enc.pix_fmt, enc.framerate = W, H, "yuv420p", 30
@@ -38,6 +38,7 @@ def h264_frame():
 class FakePC:
     def __init__(self):
         self.msgs, self.auth, self.disps, self.socks, self.uploads = [], [], [0, 2], [], {}
+        self.udp, self.hold = None, False  # đường hình UDP (xem UdpPC trong pc_view_test.py); hold: tạm không gửi hình
 
     async def start(self, tmp):
         key = ec.generate_private_key(ec.SECP256R1())
@@ -82,12 +83,16 @@ class FakePC:
             await s.send_str('{"t":"badlogin"}')
             await s.close()
             return s
-        await s.send_str(json.dumps({"t": "hello", "name": "PC-THU", "addrs": ["10.9.9.9:8443"], "token": "t" * 64, "keymap": None}))
+        hello = {"t": "hello", "name": "PC-THU", "addrs": ["10.9.9.9:8443"], "token": "t" * 64, "keymap": None}
+        if a.get("udp") and self.udp:
+            hello["udp"] = {"key": base64.b64encode(self.udp.key).decode(), "sid": self.udp.sid}
+        await s.send_str(json.dumps(hello))
 
         async def video():
             k = 0
             while not s.closed:
-                await s.send_bytes(self.frame)
+                if not self.hold and not (self.udp and self.udp.send(self.frame)):
+                    await s.send_bytes(self.frame)
                 for _ in range(5 if a.get("audio") else 0):  # 50 ms hình đi kèm 50 ms tiếng
                     await s.send_bytes(tone(k))
                     k += 1

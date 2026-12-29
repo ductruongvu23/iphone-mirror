@@ -44,6 +44,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <wincodec.h>
+#include <xinput.h>
 #include <zlib.h>  // thư viện tĩnh của MSYS2 (libz.a), không cần DLL đi kèm
 #include <wrl/client.h>
 #include <algorithm>
@@ -59,6 +60,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -2389,6 +2391,161 @@ static void udp_shards(uint32_t frame, const string& msg, std::vector<std::vecto
 static bool same_addr(const sockaddr_in& a, const sockaddr_in& b) {
     return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port;
 }
+// Dựng lại các mảnh dữ liệu còn thiếu (rỗng) trong sh[0, k) từ mảnh dư sh[k, k+m): thiếu e mảnh thì chỉ phải khử Gauss hệ e×e.
+// Trả số mảnh đã dựng, -1 nếu thiếu nhiều hơn số mảnh dư đang có.
+static int rs_recover(std::vector<std::vector<uint8_t>>& sh, int k, int m) {
+    const Gf& g = gf();
+    std::vector<int> miss, par;
+    for (int j = 0; j < k; j++) if (sh[j].empty()) miss.push_back(j);
+    for (int i = k; i < k + m && par.size() < miss.size(); i++) if (!sh[i].empty()) par.push_back(i);
+    int e = (int)miss.size();
+    if ((int)par.size() < e) return -1;
+    auto coef = [&](int i, int j) { return g.inv[(uint8_t)(i ^ j)]; };
+    auto add = [&](std::vector<uint8_t>& o, const std::vector<uint8_t>& d, uint8_t c) {
+        for (size_t t = 0; t < o.size(); t++) o[t] ^= g.mul[c][d[t]];
+    };
+    std::vector<std::vector<uint8_t>> a(e), y(e);  // a·(mảnh thiếu) = y, với y = mảnh dư trừ phần của các mảnh đang có
+    for (int r = 0; r < e; r++) {
+        y[r] = sh[par[r]];
+        for (int j = 0; j < k; j++) if (!sh[j].empty()) add(y[r], sh[j], coef(par[r], j));
+        for (int j : miss) a[r].push_back(coef(par[r], j));
+    }
+    for (int c = 0; c < e; c++) {
+        int p = c;
+        while (p < e && !a[p][c]) p++;
+        if (p == e) return -1;
+        std::swap(a[p], a[c]), std::swap(y[p], y[c]);
+        uint8_t f = g.inv[a[c][c]];
+        for (auto& x : a[c]) x = g.mul[f][x];
+        for (auto& x : y[c]) x = g.mul[f][x];
+        for (int r = 0; r < e; r++)
+            if (uint8_t q = a[r][c]; r != c && q) add(a[r], a[c], q), add(y[r], y[c], q);
+    }
+    for (int r = 0; r < e; r++) sh[miss[r]] = std::move(y[r]);
+    return e;
+}
+
+// Phía xem (cửa sổ Điều khiển PC khác; app iPhone có bản Swift trong UDPVideo.swift): dựng khung từ các mảnh, giao đúng thứ tự. Khung
+// không dựng được thì bỏ, xin khung khoá, và bỏ luôn các khung sau cho tới khung khoá để không hiện hình vỡ.
+struct FrameAssembler {
+    struct Block { int k = 0, m = 0, got = 0; bool done = false; std::vector<std::vector<uint8_t>> sh; };
+    struct Frame { size_t len = 0; int done = 0; std::vector<Block> b; string whole; };
+    std::map<uint32_t, Frame> frames;
+    uint32_t next = 0, newest = 0, gap = 0, last = 0, received = 0, fixed = 0, lost = 0;  // next: khung kế phải giao; last: khung vừa giao
+    ULONGLONG gap_at = 0, asked = 0;
+    bool started = false, wait_key = true;
+    std::function<void(const string&)> deliver;
+    std::function<void()> need_key;
+
+    void add(const std::vector<uint8_t>& p, ULONGLONG now) {
+        if (p.size() != udp::VHDR + udp::SHARD) return;
+        received++;
+        uint32_t f = (uint32_t)get_be(&p[0], 4);
+        size_t len = (size_t)get_be(&p[4], 4), per = (size_t)udp::KMAX * udp::SHARD, off = p[8] * per;
+        int bi = p[8], nb = p[9], i = p[10], k = p[11], m = p[12];
+        if (bi >= nb || len <= off || len > nb * per || i >= k + m || k + m > 255) return;
+        size_t part = std::min(per, len - off);
+        if (k != (int)((part + udp::SHARD - 1) / udp::SHARD)) return;
+        if (!started) started = true, next = newest = f, asked = now;
+        if (f < next) return;  // khung đã giao hoặc đã bỏ
+        Frame& fr = frames[f];
+        if (fr.b.empty()) fr.len = len, fr.b.resize(nb);
+        if (fr.len != len || (int)fr.b.size() != nb || fr.b[bi].done) return;
+        Block& b = fr.b[bi];
+        if (b.sh.empty()) b.k = k, b.m = m, b.sh.resize(k + m);
+        if (b.m != m || !b.sh[i].empty()) return;
+        b.sh[i].assign(p.begin() + udp::VHDR, p.end());
+        if (++b.got >= k) {
+            fixed += rs_recover(b.sh, k, m);
+            fr.whole.resize(len);
+            for (int j = 0; j < k; j++) memcpy(&fr.whole[off + (size_t)j * udp::SHARD], b.sh[j].data(), std::min<size_t>(udp::SHARD, part - (size_t)j * udp::SHARD));
+            b.sh.clear(), b.done = true, fr.done++;
+        }
+        newest = std::max(newest, f);
+        flush(now);
+    }
+    void flush(ULONGLONG now) {
+        while (started && next <= newest) {
+            auto it = frames.find(next);
+            if (it != frames.end() && it->second.done == (int)it->second.b.size()) {
+                string whole = std::move(it->second.whole);
+                frames.erase(it);
+                last = next++;
+                if (wait_key && !(whole[0] & 1)) continue;  // chưa tới khung khoá
+                wait_key = false;
+                deliver(whole);
+                continue;
+            }
+            if (next == newest) return;  // khung mới nhất: còn đang tới
+            if (gap != next) gap = next, gap_at = now;
+            if (newest - next <= 3 && now - gap_at <= 80) return;  // chờ gói tới trễ; quá 3 khung hoặc 80 ms thì coi như mất
+            frames.erase(next++), lost++;
+            if (!wait_key) wait_key = true, asked = now, need_key();
+        }
+    }
+    void tick(ULONGLONG now) {
+        flush(now);
+        if (started && wait_key && now - asked > 500) asked = now, need_key();  // xin rồi mà khung khoá chưa tới
+    }
+};
+struct UdpVideo {
+    SOCKET s;
+    Gcm g;
+    uint32_t sid;
+    uint64_t seq = 0, challenge = 0;
+    Replay seen_seq;
+    FrameAssembler as;
+    std::atomic<bool> stop{false};
+    std::atomic<ULONGLONG> seen{0};  // lúc nhận gói hình gần nhất
+    std::thread th;
+    // frame, need_key chạy trên luồng nhận. Gửi tới đúng máy và cổng mà kết nối TCP đang dùng.
+    UdpVideo(SOCKET tcp, const uint8_t key[32], uint32_t id, std::function<void(const string&)> frame, std::function<void()> need_key) : g(key), sid(id) {
+        as.deliver = std::move(frame), as.need_key = std::move(need_key);
+        sockaddr_in a{};
+        int n = sizeof a, rb = 4 << 20;  // đủ chứa vài khung khoá trong lúc đang giải mã
+        u_long nb = 1;
+        getpeername(tcp, (sockaddr*)&a, &n);
+        s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, (char*)&rb, sizeof rb);
+        ioctlsocket(s, FIONBIO, &nb);
+        connect(s, (sockaddr*)&a, sizeof a);  // chỉ nhận gói từ PC đó
+        th = std::thread([this] { run(); });
+    }
+    ~UdpVideo() { stop = true, th.join(), closesocket(s); }
+    void report(bool hello) {  // chào, hoặc báo số liệu kèm thử thách của PC; cũng giữ cổng NAT mở
+        uint8_t b[24];
+        put_be(b, challenge, 8), put_be(b + 8, as.received, 4), put_be(b + 12, as.fixed, 4), put_be(b + 16, as.lost, 4), put_be(b + 20, as.last, 4);
+        string p = seal_packet(g, hello ? udp::HELLO : udp::FEEDBACK, sid, ++seq, udp::UP, b, sizeof b);
+        ::send(s, p.data(), (int)p.size(), 0);
+    }
+    void run() {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);  // khung được giải mã ngay trên luồng này
+        std::vector<uint8_t> body;
+        uint8_t p[2048];
+        for (ULONGLONG next = 0; !stop;) {
+            ULONGLONG now = GetTickCount64();
+            if (now >= next) {
+                bool flowing = now - seen < 1000;
+                report(!challenge && !flowing);
+                as.tick(now);
+                next = now + (flowing ? 100 : 250);
+            }
+            fd_set rd;
+            FD_ZERO(&rd);
+            FD_SET(s, &rd);
+            timeval tv{0, 50000};
+            if (select(0, &rd, nullptr, nullptr, &tv) <= 0) continue;
+            int n = recv(s, (char*)p, sizeof p, 0);
+            if (n < udp::HDR + udp::TAG || (uint32_t)get_be(p + 2, 4) != sid) continue;  // gói lạ, hoặc ICMP "cổng đóng": bỏ
+            uint64_t q = get_be(p + 6, 8);
+            if (!seen_seq.check(q) || !open_packet(g, udp::DOWN, p, n, body)) continue;
+            seen_seq.accept(q);
+            if (p[0] == udp::ACK && body.size() >= 8) challenge = get_be(body.data(), 8), report(false);  // trả thử thách: hình chuyển sang UDP
+            else if (p[0] == udp::VIDEO) seen = GetTickCount64(), as.add(body, seen);
+        }
+        CoUninitialize();
+    }
+};
 
 // ======================= Tay cầm ảo (ViGEmBus) =======================
 // TV gửi trạng thái tay cầm {"t":"pad","b":nút XInput,"lt","rt":0..255,"lx","ly","rx","ry":-32768..32767}. PC cắm một tay cầm
@@ -2411,6 +2568,23 @@ static bool pad_report(const string& m, vigem::Report& r) {
     auto tr = [&](const char* k) { return jnum(m, k, v) ? (BYTE)std::clamp(v, 0.0, 255.0) : (BYTE)0; };
     r = {(USHORT)std::clamp(b, 0.0, 65535.0), tr("lt"), tr("rt"), ax("lx"), ax("ly"), ax("rx"), ax("ry")};
     return true;
+}
+static bool pad_read(DWORD i, vigem::Report& r) {  // tay cầm XInput thứ i cắm vào máy này (cửa sổ Điều khiển PC khác gửi sang PC kia)
+    static_assert(sizeof(XINPUT_GAMEPAD) == sizeof r);
+    static auto get = (DWORD(WINAPI*)(DWORD, XINPUT_STATE*))(void*)GetProcAddress(LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), "XInputGetState");
+    XINPUT_STATE s{};
+    if (g_test) {  // chạy thử: không đọc tay cầm thật
+        string b = read_file(g_dir + L"\\pad.bin");
+        if (i || b.size() != sizeof r) return false;
+        memcpy(&s.Gamepad, b.data(), sizeof r);
+    } else if (!get || get(i, &s)) return false;
+    memcpy(&r, &s.Gamepad, sizeof r);
+    return true;
+}
+static string pad_msg(const vigem::Report& r) {
+    char b[160];
+    snprintf(b, sizeof b, R"({"t":"pad","b":%d,"lt":%d,"rt":%d,"lx":%d,"ly":%d,"rx":%d,"ry":%d})", r.buttons, r.lt, r.rt, r.lx, r.ly, r.rx, r.ry);
+    return b;
 }
 struct Gamepad {
     HANDLE h = INVALID_HANDLE_VALUE;
@@ -2629,6 +2803,8 @@ struct Session {
     bool uvalid = false;
     Replay urep;
     ULONGLONG ulast = 0;                      // lúc nhận gói hợp lệ gần nhất; im 3 giây thì quay về TCP
+    std::atomic<ULONGLONG> usent_at{0};       // lúc gửi xong khung gần nhất
+    ULONGLONG utail = 400;                    // chờ chừng này mà máy xem vẫn thiếu khung cuối thì gửi lại hình
     uint32_t fb_recv = 0, fb_fixed = 0, fb_lost = 0;  // iPhone báo (cộng dồn): mảnh nhận, mảnh dựng lại nhờ FEC, khung mất
     ~Session() { SecureZeroMemory(ukey, sizeof ukey); restore_mode(); }
     void restore_mode() {
@@ -2648,6 +2824,7 @@ struct Session {
             std::lock_guard l(umu);
             to = upeer;
         }
+        usent_at = GetTickCount64();  // trước khi tăng số khung: báo cáo tới lúc đang gửi không bị hiểu là mất khung cuối
         udp_shards(++ufno, msg, shards);
         int i = 0;
         for (auto& b : shards) {
@@ -2655,7 +2832,7 @@ struct Session {
             sendto(g_udp, p.data(), (int)p.size(), 0, (sockaddr*)&to, sizeof to);
             if (++i >= 64 && i % 32 == 0) Sleep(1);
         }
-        usent += shards.size();
+        usent += shards.size(), usent_at = GetTickCount64();
     }
     explicit Session(SOCKET s) : t(s) {
         sockaddr_in a{};
@@ -3018,9 +3195,9 @@ struct Session {
                 vigem::Report r;
                 bool first = !pad.failed && !pad.serial;
                 if (pad_report(m, r) && !pad.send(r) && first) {
-                    logf("TV có tay cầm nhưng PC chưa cài ViGEmBus (driver tay cầm ảo): tải ở github.com/nefarius/ViGEmBus/releases");
+                    logf("Máy đang kết nối có tay cầm nhưng PC này chưa cài ViGEmBus (driver tay cầm ảo): tải ở github.com/nefarius/ViGEmBus/releases");
                     ws_send(t, 1, R"({"t":"nopad"})");
-                } else if (first && pad.serial) logf("Đã cắm tay cầm Xbox ảo cho TV");
+                } else if (first && pad.serial) logf("Đã cắm tay cầm Xbox ảo cho máy đang kết nối");
             } else if (ty == "clip") {
                 double on;
                 if (jnum(m, "on", on)) clip = on != 0;
@@ -3090,8 +3267,12 @@ static void udp_loop() {
         s->urep.accept(seq);
         s->ulast = GetTickCount64();
         if (s->uvalid && same_addr(from, s->upeer)) {
-            if (body.size() >= 20) s->fb_recv = (uint32_t)get_be(&body[8], 4), s->fb_fixed = (uint32_t)get_be(&body[12], 4),
-                                   s->fb_lost = (uint32_t)get_be(&body[16], 4);
+            if (body.size() < 24) continue;
+            s->fb_recv = (uint32_t)get_be(&body[8], 4), s->fb_fixed = (uint32_t)get_be(&body[12], 4), s->fb_lost = (uint32_t)get_be(&body[16], 4);
+            // Màn hình đứng yên đúng lúc khung cuối bị mất: không còn khung sau để máy xem biết mà xin, nên PC tự gửi lại hình.
+            // Mỗi lần gửi lại thì chờ gấp đôi: mạng trễ cao không bị dồn khung khoá.
+            if ((uint32_t)get_be(&body[20], 4) >= s->ufno) s->utail = 400;
+            else if (s->ulast - s->usent_at > s->utail) s->want_key = true, s->usent_at = s->ulast, s->utail = std::min<ULONGLONG>(s->utail * 2, 8000);
             continue;
         }
         if (s->uchal && get_be(body.data(), 8) == s->uchal && same_addr(from, s->ucand)) {  // trả đúng thử thách
@@ -4636,7 +4817,7 @@ static void vnc_dialog() {
 // ======================= Điều khiển PC khác =======================
 // Cửa sổ kiểu Moonlight ngay trong app, nói cùng giao thức với app iPhone và TV: TLS (ghim chứng chỉ) + WebSocket, hình giải mã
 // và xoay bằng GPU (Player). Chuột thường: con trỏ tới đâu PC kia theo tới đó; Chuột game: gửi độ dời như chuột cắm thẳng.
-// shortcut: hình chỉ đi TCP; mạng ngoài hay rớt gói thì cần thêm phía nhận UDP + Reed-Solomon như app iPhone (UDPVideo.swift).
+// Hình đi UDP khi mạng cho qua (UdpVideo), không thì TCP. shortcut: tiếng luôn đi TCP; mạng rớt gói nhiều thì tiếng khựng trước hình.
 struct Pc {  // PC đã đăng nhập một lần: lần sau vào thẳng bằng khoá thiết bị
     string name, addrs, user, cert, token;  // addrs: "ip:cổng,ip:cổng"; cert: SHA-256 chứng chỉ đã ghim
     int rot = 0;
@@ -4771,7 +4952,7 @@ struct View : std::enable_shared_from_this<View> {
     Player play;
     Speaker speaker;  // của luồng mạng
     HWND hwnd = nullptr, video = nullptr, b_full = nullptr, b_game = nullptr, b_sound = nullptr, info = nullptr;
-    std::atomic<bool> stop{false}, live{false};
+    std::atomic<bool> stop{false}, live{false}, udp{false};  // udp: hình đang đi đường UDP
     std::atomic<int> rot{0};  // số lần xoay 90 độ
     std::atomic<uint64_t> frames{0}, bytes{0};
     std::mutex sm;  // s: luồng giao diện đóng socket cho luồng mạng thoát
@@ -4784,7 +4965,7 @@ struct View : std::enable_shared_from_this<View> {
     string enc;
     int vw = 0, vh = 0, q[4] = {-1, -1, -1, -1}, disp[2] = {0, 1}, ping = 0;
     // Hàng đợi gửi: luồng riêng gửi đi để móc bàn phím và cửa sổ không bao giờ phải chờ mạng. Di chuột dồn lại khi mạng bận.
-    struct Out { char k; double x, y; string s; };  // k: 'm' vị trí, 'r' độ dời, 'w' cuộn, 's' tin khác
+    struct Out { char k; double x, y; string s; };  // k: 'm' vị trí, 'r' độ dời, 'w' cuộn, 'p' tay cầm (x: nút), 's' tin khác
     std::mutex qm;
     std::condition_variable qc;
     std::deque<Out> out;
@@ -4801,7 +4982,8 @@ struct View : std::enable_shared_from_this<View> {
         {
             std::lock_guard g(qm);
             if (!out.empty() && out.back().k == k && k == 'm') out.back().x = x, out.back().y = y;
-            else if (!out.empty() && out.back().k == k && k != 's') out.back().x += x, out.back().y += y;
+            else if (!out.empty() && out.back().k == k && k == 'p' && out.back().x == x) out.back().s = std::move(m);  // cần, cò: chỉ cần số mới nhất
+            else if (!out.empty() && out.back().k == k && (k == 'r' || k == 'w')) out.back().x += x, out.back().y += y;
             else if (out.size() < 2000) out.push_back({k, x, y, std::move(m)});
         }
         qc.notify_one();
@@ -4818,7 +5000,7 @@ struct View : std::enable_shared_from_this<View> {
     }
     void key(const string& name, bool down) { say(R"({"t":"k","keys":")" + jesc(name) + R"(","d":)" + (down ? "1}" : "0}")); }
     static string json(const Out& o) {
-        if (o.k == 's') return o.s;
+        if (o.k == 's' || o.k == 'p') return o.s;
         char b[96];
         if (o.k == 'm') snprintf(b, sizeof b, R"({"t":"m","x":%.5f,"y":%.5f})", o.x, o.y);
         else snprintf(b, sizeof b, R"({"t":"%c","dx":%.0f,"dy":%.0f})", o.k, o.x, o.y);
@@ -4964,7 +5146,8 @@ static int view_session(View& v, std::wstring& why, bool was_live) {
     if (pc.rot & 1) std::swap(fw, fh);
     static const bool hevc = Player::find(true);
     string auth = R"({"token":")" + pc.token + "\"" + (v.pass.empty() ? "" : R"(,"user":")" + jesc(pc.user) + R"(","pass":")" + jesc(v.pass) + "\"") +
-                  R"(,"hevc":)" + (hevc ? "true" : "false") + R"(,"audio":)" + (g_sound ? "true" : "false") + R"(,"clip":)" + (g_clip ? "true" : "false") + R"(,"fw":)" + std::to_string(fw) + R"(,"fh":)" + std::to_string(fh) + "}";
+                  R"(,"hevc":)" + (hevc ? "true" : "false") + R"(,"audio":)" + (g_sound ? "true" : "false") + R"(,"clip":)" + (g_clip ? "true" : "false") +
+                  R"(,"udp":true,"fw":)" + std::to_string(fw) + R"(,"fh":)" + std::to_string(fh) + "}";
     if (!ws_send(*t, 1, auth)) return VE_RETRY;
     SecureZeroMemory(auth.data(), auth.size());
 
@@ -4980,11 +5163,53 @@ static int view_session(View& v, std::wstring& why, bool was_live) {
             g.lock();
         }
     });
-    int op = 0, bad = 0, end = VE_RETRY;
+    // Tay cầm cắm vào máy này: gửi sang PC kia khi cửa sổ đang ở trước mặt, rời cửa sổ thì nhả hết nút
+    std::thread pads([&] {
+        vigem::Report r, was{};
+        for (DWORD slot = 4; !done; Sleep(slot < 4 ? 8 : 500)) {
+            bool front = g_test || GetForegroundWindow() == v.hwnd;
+            if (slot == 4) {  // hỏi chỗ trống tốn vài ms nên chỉ dò mỗi nửa giây
+                for (slot = 0; slot < 4 && !pad_read(slot, r);) slot++;
+                if (slot == 4 || !v.live) { slot = 4; continue; }
+                view_note(v, L"Tay cầm của máy này đang điều khiển PC kia");
+            }
+            bool have = pad_read(slot, r);
+            if (!have) slot = 4;
+            if (!have || !front) r = {};
+            if (memcmp(&r, &was, sizeof r)) was = r, v.push('p', r.buttons, 0, pad_msg(r));
+        }
+    });
+    int op = 0, end = VE_RETRY;
     string m;
+    // Hình tới bằng hai đường: luồng này (TCP) và luồng của UdpVideo. PC đổi đường thì bắt đầu lại bằng khung khoá.
+    std::mutex fm;  // các biến dưới
+    int bad = 0;
+    int64_t n = 0;
+    ULONGLONG asked = GetTickCount64();
     bool need_key = true;
     double shape = 0;  // tỉ lệ hình đang hiện; 0 = chưa có hình
-    for (int64_t n = 0; ws_read(*t, op, m);) {
+    std::unique_ptr<UdpVideo> uv;
+    auto video = [&](const string& f, bool udp) {  // false: không giải mã nổi nữa
+        std::lock_guard g(fm);
+        ULONGLONG now = GetTickCount64();
+        if (!udp && uv && now - uv->seen < 300) return true;  // khung cũ còn kẹt trong TCP từ trước khi PC chuyển sang UDP
+        if (udp != v.udp) v.udp = udp, need_key = true;
+        if (need_key && !(f[0] & 1)) {
+            if (now - asked > 500) asked = now, v.say(R"({"t":"key"})");
+            return true;
+        }
+        if (!v.play.feed(f.data() + 1, f.size() - 1, f[0] & 2, n++ * 166667)) {
+            need_key = true, asked = now, v.say(R"({"t":"key"})");
+            return ++bad < 5;  // mất card đồ hoạ (đổi driver, rút dock) thì nối lại
+        }
+        need_key = false, bad = 0;
+        RECT c = v.play.crop;
+        double a = (double)(c.right - c.left) / std::max<LONG>(1, c.bottom - c.top);
+        if (std::abs(a - shape) > 0.02) shape = a, PostMessageW(v.hwnd, WM_APP_VIEW, VM_LIVE, 0);  // hình đầu tiên, hoặc đổi sang màn hình dáng khác
+        v.frames++, v.bytes += f.size();
+        return true;
+    };
+    while (ws_read(*t, op, m)) {
         if (op == 2 && m.size() > 1 && m[0] == SOUND) {
             if (g_test) {  // chạy thử: ghi ra file để so, loa chỉ phát im lặng
                 std::ofstream(std::filesystem::path(g_dir + L"\\sound.raw"), std::ios::binary | std::ios::app).write(&m[1], m.size() - 1);
@@ -4995,21 +5220,7 @@ static int view_session(View& v, std::wstring& why, bool was_live) {
             continue;
         }
         if (op == 2 && m.size() > 1) {
-            if (need_key && !(m[0] & 1)) continue;
-            if (v.play.feed(m.data() + 1, m.size() - 1, m[0] & 2, n++ * 166667)) {
-                need_key = false, bad = 0;
-                RECT c = v.play.crop;
-                double a = (double)(c.right - c.left) / std::max<LONG>(1, c.bottom - c.top);
-                if (std::abs(a - shape) > 0.02) shape = a, PostMessageW(v.hwnd, WM_APP_VIEW, VM_LIVE, 0);  // hình đầu tiên, hoặc đổi sang màn hình dáng khác
-                v.frames++, v.bytes += m.size();
-            } else {
-                need_key = true, v.say(R"({"t":"key"})");
-                if (++bad >= 5) {  // mất card đồ hoạ (đổi driver, rút dock) thì nối lại; chưa từng có hình thì máy này không giải mã được
-                    if (!shape && !was_live) end = VE_FAIL, why = L"Card đồ hoạ của máy này không giải mã được hình. Cập nhật driver, hoặc mở https://" +
-                                                                  wide(used) + L" bằng Edge hay Chrome.";
-                    break;
-                }
-            }
+            if (!video(m, false)) break;
             continue;
         }
         string ty, x;
@@ -5029,6 +5240,14 @@ static int view_session(View& v, std::wstring& why, bool was_live) {
             remember_pc(v.snap());
             v.live = true;
             logf("Đang điều khiển PC %s (%s)", utf8(v.who()).c_str(), used.c_str());
+            if (size_t p = jfind(m, "udp"); p != string::npos && jstr(m.substr(p), "key", x) && jnum(m.substr(p), "sid", d)) {
+                BYTE key[32];
+                DWORD kn = sizeof key;
+                if (CryptStringToBinaryA(x.c_str(), 0, CRYPT_STRING_BASE64, key, &kn, nullptr, nullptr) && kn == sizeof key)
+                    uv = std::make_unique<UdpVideo>(s, key, (uint32_t)d, [&](const string& f) { if (!video(f, true)) shutdown(s, SD_BOTH); },
+                                                    [&] { v.say(R"({"t":"key"})"); });
+                SecureZeroMemory(key, sizeof key);
+            }
         } else if (ty == "pong") {
             std::lock_guard g(v.im);
             if (jnum(m, "c", d)) v.ping = (int)std::max(0.0, (double)GetTickCount64() - d);
@@ -5047,6 +5266,8 @@ static int view_session(View& v, std::wstring& why, bool was_live) {
         } else if (ty == "file") {  // PC kia gửi file sang: tải về ở luồng riêng
             string id, name;
             if (auto me = v.weak_from_this().lock(); me && jstr(m, "id", id) && jstr(m, "name", name)) std::thread(view_download, me, id, name).detach();
+        } else if (ty == "nopad") {
+            view_note(v, L"PC kia chưa cài ViGEmBus nên chưa nhận được tay cầm");
         } else if (ty == "badlogin") {
             end = VE_LOGIN;
             break;
@@ -5058,15 +5279,18 @@ static int view_session(View& v, std::wstring& why, bool was_live) {
             break;
         }
     }
+    uv.reset();  // dừng luồng UDP trước khi các biến ở trên hết hiệu lực
+    if (bad >= 5 && !shape && !was_live)  // chưa từng có hình: máy này không giải mã được
+        end = VE_FAIL, why = L"Card đồ hoạ của máy này không giải mã được hình. Cập nhật driver, hoặc mở https://" + wide(used) + L" bằng Edge hay Chrome.";
     if (op == 8 && m.size() >= 2) {
         int code = (uint8_t)m[0] << 8 | (uint8_t)m[1];
         if (code == 4000) end = VE_FAIL, why = L"Một thiết bị khác vừa kết nối tới PC kia.";
         if (code == 4001) end = VE_FAIL, why = L"PC kia đã ngắt kết nối.";
     }
-    v.live = false, done = true;
+    v.live = false, v.udp = false, done = true;
     v.qc.notify_all();
     shutdown(s, SD_BOTH);
-    tx.join();
+    tx.join(), pads.join();
     std::lock_guard g(v.qm);
     v.out.clear();
     return end;
@@ -5229,7 +5453,11 @@ static LRESULT CALLBACK video_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     };
     switch (msg) {
     case WM_ERASEBKGND: return 1;
-    case WM_DROPFILES: std::thread(view_upload, v->shared_from_this(), dropped((HDROP)wp)).detach(); return 0;
+    case WM_DROPFILES: {
+        auto f = dropped((HDROP)wp);
+        if (v->live) std::thread(view_upload, v->shared_from_this(), f).detach();  // chưa đăng nhập xong thì chưa biết đúng PC kia
+        return 0;
+    }
     case WM_PAINT: ValidateRect(h, nullptr), v->play.redraw(); return 0;
     case WM_SIZE: v->play.redraw(), view_clip(*v); return 0;
     case WM_SETCURSOR:  // con trỏ của PC kia đã có trong hình
@@ -5388,6 +5616,7 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             swprintf(mb, 16, L"%.1f", (b - v->pb) * 8 / 1e6);
             s = std::to_wstring(f - v->pf) + L" khung/s  ·  " + std::to_wstring(v->ping) + L" ms  ·  " + mb + L" Mbps";
             if (v->vw) s += L"  ·  " + std::to_wstring(v->vw) + L"×" + std::to_wstring(v->vh);
+            if (v->udp) s += L"  ·  UDP";
             if (GetTickCount64() < v->note_until) s = v->note;
         }
         v->pf = f, v->pb = b;
@@ -6304,6 +6533,43 @@ static int self_test() {
         CHECK(sh[3][10] == 3 && sh[3][11] == 3 && sh[3][12] == 1 && sh[2][udp::VHDR + 599] == 'x' && sh[2][udp::VHDR + 600] == 0);
         udp_shards(8, string(500000, 'y'), sh);  // khung khoá lớn: 3 khối (200 + 200 + 17 mảnh dữ liệu)
         CHECK(sh.size() == 240 + 240 + 21 && sh[480][8] == 2 && sh[480][9] == 3 && sh[480][11] == 17 && sh[480][12] == 4);
+        // Phía xem: mỗi khối mất đúng bằng số mảnh dư, tới lộn xộn và trùng lặp vẫn ra khung nguyên vẹn, đúng thứ tự
+        FrameAssembler as;
+        std::vector<string> got;
+        int asks = 0;
+        as.deliver = [&](const string& f) { got.push_back(f); };
+        as.need_key = [&] { asks++; };
+        std::mt19937 rng(7);
+        auto frame = [&](size_t len, bool key) {
+            string f(len, 0);
+            for (auto& c : f) c = (char)rng();
+            f[0] = key;
+            return f;
+        };
+        auto feed = [&](uint32_t no, const string& f, int extra, ULONGLONG now) {  // extra: mất thêm chừng này mảnh nữa mỗi khối
+            udp_shards(no, f, sh);
+            std::shuffle(sh.begin(), sh.end(), rng);
+            std::map<int, int> drop;
+            for (auto& x : sh) if (drop[x[8]]++ >= x[12] + extra) as.add(x, now), as.add(x, now);
+        };
+        string f1 = frame(300000, true), f2 = frame(3000, false), f3 = frame(1, false), f5 = frame(5000, false), f6 = frame(9000, true);
+        feed(1, f1, 0, 1000), feed(2, f2, 0, 1010), feed(3, f3, 0, 1020);
+        CHECK(got == std::vector<string>({f1, f2, f3}) && as.lost == 0 && as.fixed > 40 && as.last == 3);
+        feed(4, frame(4000, false), 1, 1030), feed(5, f5, 0, 1040);
+        as.tick(1100);
+        CHECK(got.size() == 3 && !asks);  // chưa quá 80 ms: có thể gói chỉ tới trễ
+        as.tick(1130);
+        CHECK(got.size() == 3 && asks == 1 && as.lost == 1 && as.last == 5);  // khung 5 dựa vào khung 4 đã mất: không hiện
+        as.tick(1700);
+        CHECK(asks == 2);  // khung khoá xin rồi mà chưa tới: xin lại
+        feed(6, f6, 0, 1710);
+        CHECK(got.size() == 4 && got[3] == f6);
+        for (int at : {4, 8, 9, 10, 11, 12}) {  // phần đầu mảnh vô lý: bỏ qua, không đọc ghi ra ngoài
+            udp_shards(7, f2, sh);
+            for (auto& x : sh) x[at] ^= 0xFF, as.add(x, 1720);
+        }
+        as.add({1, 2, 3}, 1720);
+        CHECK(got.size() == 4);
     }
     // Điều khiển PC khác: tên phím đi rồi về phải ra đúng phím cũ, xoay toạ độ, địa chỉ, danh sách PC đã lưu, hàng đợi gửi
     for (UINT vk : {8u, 9u, 13u, 27u, 32u, 37u, 46u, 91u, 160u, 163u, 164u, 186u, 222u, 65u, 90u, 48u, 57u, 112u, 135u, 96u, 107u, 111u, 144u, 145u}) {
