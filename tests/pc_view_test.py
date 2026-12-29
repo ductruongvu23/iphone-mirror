@@ -209,6 +209,9 @@ async def main(shots=None):
             from PIL import Image
             Image.fromarray(shot(h, True).astype(np.uint8)).save(pathlib.Path(shots) / (name + ".png"))
 
+    def info():  # thông số và tình hình gửi file: trên thanh công cụ, cửa sổ hẹp thì ở tiêu đề
+        return " ".join(text(h) for h in [app.view(), *windows(app.p.pid, "Static", app.view())])
+
     async def drain():
         await asyncio.sleep(0.15)
         return pc.take()
@@ -249,6 +252,7 @@ async def main(shots=None):
                 m = await drain()
                 assert len(m) == 1 and m[0]["t"] == "m" and abs(m[0]["x"] - x) < 0.07 and abs(m[0]["y"] - y) < 0.07, (rot, c, m)
             assert (w > h) == (rot % 2 == 0) or w == size(app.view())[0], "cửa sổ phải đổi dáng theo chiều xoay"
+            await until(lambda: "khung/s" in info(), "thông số")
             save(f"view_{rot * 90}", app.view())
             app.cmd(app.view(), ID_VROT)
         print("xoay: hình và chuột đúng cả 4 chiều")
@@ -331,7 +335,7 @@ async def main(shots=None):
         got = tmp / "File nhận được" / "bao cao.txt"
         await until(got.exists, "file PC kia gửi")
         assert got.read_bytes() == b"noi dung " * 200000 and not list(got.parent.glob("*.part"))
-        await until(lambda: any("Đã nhận bao cao.txt" in text(h) for h in windows(app.p.pid, "Static", app.view())), "báo đã nhận")
+        await until(lambda: "Đã nhận bao cao.txt" in info(), "báo đã nhận")
         print("file: gửi và nhận đúng từng byte")
 
         # tay cầm cắm vào máy này (chạy thử đọc từ pad.bin): đúng từng nút và cần; rút ra thì nhả hết
@@ -353,8 +357,6 @@ async def main(shots=None):
         assert len(pc.auth) == n + 1 and pc.auth[-1]["token"] == "t" * 64 and "pass" not in pc.auth[-1]
 
         # hình qua UDP: hiện đúng dù mất 20% gói; khung TCP cũ tới trễ thì bỏ; mất trọn khung thì xin khung khoá; UDP đứt thì về TCP
-        info = lambda: " ".join(text(h) for h in windows(app.p.pid, "Static", app.view()))
-
         def corner():  # màu ở góc vốn là đỏ
             (w, h), img = size(video), shot(video)
             x, y = corner_xy(w, h, 1, "R")

@@ -5318,11 +5318,10 @@ static void view_thread(std::shared_ptr<View> v) {
     CoUninitialize();
 }
 
-static int VS(const View& v, int x) { return MulDiv(x, GetDpiForWindow(v.hwnd), 96); }
 static void view_layout(View& v) {
     RECT r;
     GetClientRect(v.hwnd, &r);
-    int b = v.bar ? VS(v, VIEW_BAR) : 0;
+    int b = v.bar ? S(VIEW_BAR) : 0;
     // toàn màn hình: thanh hiện ra thì đẩy hình xuống chứ không co lại, hình không nhảy cỡ
     if (v.video) MoveWindow(v.video, 0, b, r.right, std::max<int>(1, v.full ? r.bottom : r.bottom - b), TRUE);
     for (auto& c : g_ctls) {
@@ -5345,8 +5344,8 @@ static void view_release(View& v) {  // mất focus: thả mọi phím và nút 
     for (auto& b : v.buttons) v.key(b, false);
     v.keys.clear(), v.buttons.clear();
 }
-static void view_title(View& v) {
-    SetWindowTextW(v.hwnd, (v.who() + (v.game ? L" - Ctrl+Alt+Shift+M: thả chuột" : L" - Remote Desk")).c_str());
+static void view_title(View& v, const std::wstring& stat = L"") {  // stat: thông số, khi cửa sổ hẹp không còn chỗ trên thanh công cụ
+    set_text(v.hwnd, v.who() + (v.game ? L" - Ctrl+Alt+Shift+M: thả chuột" : stat.empty() ? L" - Remote Desk" : L" - " + stat));
 }
 static void view_game(View& v, bool on) {
     v.game = on;
@@ -5380,13 +5379,13 @@ static void view_full(View& v, bool on) {
 }
 static void view_fit(View& v) {  // cửa sổ thường: ôm vừa hình (lúc có hình đầu tiên, lúc xoay), không lòi khỏi màn hình
     if (v.full || IsZoomed(v.hwnd) || !v.play.crop.right) return;
-    int w = v.play.crop.right - v.play.crop.left, h = v.play.crop.bottom - v.play.crop.top, b = VS(v, VIEW_BAR);
+    int w = v.play.crop.right - v.play.crop.left, h = v.play.crop.bottom - v.play.crop.top, b = S(VIEW_BAR);
     if (v.rot & 1) std::swap(w, h);
     MONITORINFO mi{sizeof mi};
     GetMonitorInfoW(MonitorFromWindow(v.hwnd, MONITOR_DEFAULTTONEAREST), &mi);
     RECT a = mi.rcWork, cur, rc{};
     double k = std::min({(a.right - a.left) * 0.85 / w, ((a.bottom - a.top) * 0.9 - b) / h, 1.0});
-    rc.right = std::max<LONG>((LONG)(w * k), VS(v, VIEW_MIN)), rc.bottom = (LONG)(h * k) + b;
+    rc.right = std::max<LONG>((LONG)(w * k), S(VIEW_MIN)), rc.bottom = (LONG)(h * k) + b;
     AdjustWindowRectExForDpi(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0, GetDpiForWindow(v.hwnd));
     int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
     GetWindowRect(v.hwnd, &cur);
@@ -5466,7 +5465,7 @@ static LRESULT CALLBACK video_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     case WM_MOUSEMOVE: {
         int y = (short)HIWORD(lp);
-        if (v->full && !v->game && v->buttons.empty() && v->bar != (v->bar ? y < VS(*v, 24) : y <= 0))  // chạm mép trên: hiện thanh
+        if (v->full && !v->game && v->buttons.empty() && v->bar != (v->bar ? y < S(24) : y <= 0))  // chạm mép trên: hiện thanh
             v->bar = !v->bar, view_layout(*v);
         if (!v->game) point((short)LOWORD(lp), y);
         return 0;
@@ -5592,7 +5591,7 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT:
         buffered_paint(h, [v](HDC m, RECT cr) {
             RECT r = cr;
-            if (v->bar) r.top = VS(*v, VIEW_BAR);
+            if (v->bar) r.top = S(VIEW_BAR);
             FillRect(m, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
             std::lock_guard g(v->im);
             center_note(m, r, v->status);
@@ -5605,7 +5604,7 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SIZE: view_layout(*v); return 0;
     case WM_MOVE: view_clip(*v); return 0;
     case WM_SETFOCUS: SetFocus(v->video); return 0;
-    case WM_GETMINMAXINFO: ((MINMAXINFO*)lp)->ptMinTrackSize = {VS(*v, VIEW_MIN + 16), VS(*v, 240)}; return 0;
+    case WM_GETMINMAXINFO: ((MINMAXINFO*)lp)->ptMinTrackSize = {S(VIEW_MIN + 16), S(240)}; return 0;
     case WM_TIMER: {
         v->say(R"({"t":"ping","c":)" + std::to_string(GetTickCount64()) + "}");
         uint64_t f = v->frames, b = v->bytes;
@@ -5620,7 +5619,11 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (GetTickCount64() < v->note_until) s = v->note;
         }
         v->pf = f, v->pb = b;
-        set_text(v->info, s);
+        RECT r;
+        GetClientRect(v->info, &r);
+        bool room = r.right >= S(240);
+        set_text(v->info, room ? s : L"");
+        view_title(*v, room ? L"" : s);
         return 0;
     }
     case WM_COMMAND:
@@ -5981,6 +5984,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         RECT* r = (RECT*)lp;
         SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         layout();
+        if (g_view) view_layout(*g_view);
         InvalidateRect(h, nullptr, TRUE);
         return 0;
     }
