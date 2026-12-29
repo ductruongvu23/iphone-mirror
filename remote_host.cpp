@@ -148,12 +148,26 @@ static bool fix_headers(string& d, string& hdrs, bool hevc = false) {
 }
 
 // ======================= Chụp màn hình (DXGI) =======================
+// Màn hình đặt dọc hoặc lật ngược trong Windows: DXGI vẫn trả hình chưa xoay, phải xoay rot*90 độ theo chiều kim đồng hồ
+// thì hình mới đứng thẳng và khớp toạ độ chuột. Đi theo khối 32×32 để không trượt cache.
+static void rotate_bgra(const uint8_t* src, size_t pitch, int w, int h, int rot, uint8_t* dst) {
+    int dw = rot & 1 ? h : w;
+    for (int by = 0; by < h; by += 32)
+        for (int bx = 0; bx < w; bx += 32)
+            for (int y = by; y < std::min(h, by + 32); y++)
+                for (int x = bx; x < std::min(w, bx + 32); x++) {
+                    int X = rot == 1 ? h - 1 - y : rot == 2 ? w - 1 - x : y, Y = rot == 1 ? x : rot == 2 ? h - 1 - y : w - 1 - x;
+                    memcpy(dst + ((size_t)Y * dw + X) * 4, src + y * pitch + x * 4, 4);
+                }
+}
 struct Capture {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<IDXGIOutputDuplication> dup;
     ComPtr<ID3D11Texture2D> staging;
-    int w = 0, h = 0;
+    int w = 0, h = 0;           // cỡ hình như người dùng nhìn thấy (đã xoay)
+    int tw = 0, th = 0, rot = 0;  // cỡ hình DXGI trả về và số lần 90 độ phải xoay
+    int idx = 0, outs = 0;      // đang chụp màn hình thứ mấy trên tổng số
     std::vector<uint8_t> bgra;  // khung gần nhất, stride w*4
     std::vector<uint8_t> shape, saved;
     DXGI_OUTDUPL_POINTER_SHAPE_INFO si{};
@@ -165,26 +179,27 @@ struct Capture {
     wchar_t name[32]{};  // \\.\DISPLAYn, để đổi chế độ màn hình
 
     // disp: 0 = màn hình chính, 1, 2... = các màn hình khác xếp từ trái sang phải (màn hình ảo cho TV cũng tính).
-    // Không có màn hình đó thì chụp màn hình chính. shortcut: không xoay theo màn hình dọc.
+    // Không có màn hình đó thì chụp màn hình chính.
     bool init(int disp = 0) {
         dup.Reset(); staging.Reset(); ctx.Reset(); dev.Reset();
         bgra.clear(), py1 = py0 = 0;  // đổi độ phân giải: khung cũ sai cỡ, chưa có khung mới thì không đổi màu/vẽ chuột
         ComPtr<IDXGIFactory1> f;
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) return false;
-        std::vector<std::pair<ComPtr<IDXGIAdapter1>, ComPtr<IDXGIOutput>>> outs;
+        std::vector<std::pair<ComPtr<IDXGIAdapter1>, ComPtr<IDXGIOutput>>> all;
         ComPtr<IDXGIAdapter1> a;
         for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
             ComPtr<IDXGIOutput> o;
-            for (UINT j = 0; a->EnumOutputs(j, &o) != DXGI_ERROR_NOT_FOUND; j++) outs.push_back({a, o});
+            for (UINT j = 0; a->EnumOutputs(j, &o) != DXGI_ERROR_NOT_FOUND; j++) all.push_back({a, o});
         }
         auto rect = [](auto& p) { DXGI_OUTPUT_DESC d; p.second->GetDesc(&d); return d.DesktopCoordinates; };
-        std::stable_sort(outs.begin(), outs.end(), [&](auto& x, auto& y) {
+        std::stable_sort(all.begin(), all.end(), [&](auto& x, auto& y) {
             RECT a = rect(x), b = rect(y);
             bool pa = !a.left && !a.top, pb = !b.left && !b.top;
             return pa != pb ? pa : a.left < b.left;
         });
-        if (outs.empty()) return false;
-        auto& [ad, out] = outs[disp >= 0 && disp < (int)outs.size() ? disp : 0];
+        if (all.empty()) return false;
+        outs = (int)all.size(), idx = disp >= 0 && disp < outs ? disp : 0;
+        auto& [ad, out] = all[idx];
         ComPtr<IDXGIOutput1> o1;
         if (FAILED(out.As(&o1)) ||
             FAILED(D3D11CreateDevice(ad.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx)) ||
@@ -195,18 +210,10 @@ struct Capture {
         desk = od.DesktopCoordinates;
         wcscpy_s(name, od.DeviceName);
         w = desk.right - desk.left, h = desk.bottom - desk.top;
+        DXGI_OUTDUPL_DESC dd;
+        dup->GetDesc(&dd);
+        rot = std::max(0, (int)dd.Rotation - (int)DXGI_MODE_ROTATION_IDENTITY);
         return true;
-    }
-    static int count() {  // số màn hình đang bật
-        ComPtr<IDXGIFactory1> f;
-        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) return 0;
-        int n = 0;
-        ComPtr<IDXGIAdapter1> a;
-        for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
-            ComPtr<IDXGIOutput> o;
-            for (UINT j = 0; a->EnumOutputs(j, &o) != DXGI_ERROR_NOT_FOUND; j++) n++;
-        }
-        return n;
     }
     // 1 = có thay đổi (hình hoặc chuột), 0 = hết giờ, -1 = mất quyền (cần init lại)
     int grab(UINT timeout_ms) {
@@ -226,8 +233,9 @@ struct Capture {
             res.As(&tex);
             D3D11_TEXTURE2D_DESC td;
             tex->GetDesc(&td);
-            if (!staging || (int)td.Width != w || (int)td.Height != h) {
-                w = td.Width, h = td.Height;
+            if (!staging || (int)td.Width != tw || (int)td.Height != th) {
+                tw = td.Width, th = td.Height;
+                w = rot & 1 ? th : tw, h = rot & 1 ? tw : th;
                 td.Usage = D3D11_USAGE_STAGING, td.BindFlags = 0, td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
                 td.MiscFlags = 0, td.MipLevels = td.ArraySize = 1;
                 staging.Reset();
@@ -237,7 +245,8 @@ struct Capture {
             D3D11_MAPPED_SUBRESOURCE m;
             if (SUCCEEDED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
                 bgra.resize((size_t)w * h * 4);
-                for (int y = 0; y < h; y++) memcpy(&bgra[(size_t)y * w * 4], (uint8_t*)m.pData + (size_t)y * m.RowPitch, w * 4);
+                if (rot) rotate_bgra((uint8_t*)m.pData, m.RowPitch, tw, th, rot, bgra.data());
+                else for (int y = 0; y < h; y++) memcpy(&bgra[(size_t)y * w * 4], (uint8_t*)m.pData + (size_t)y * m.RowPitch, w * 4);
                 ctx->Unmap(staging.Get(), 0);
             }
         }
@@ -2180,7 +2189,7 @@ struct Session {
     std::atomic<int> live_mbps{0};  // bitrate đang dùng sau khi tự điều chỉnh theo mạng
     std::mutex info_mu;
     string enc_name, peer = "?";
-    int vw = 0, vh = 0;
+    int vw = 0, vh = 0, vdisp = 0, vouts = 0;  // cỡ hình đang phát; màn hình thứ mấy trên tổng số
     bool client_hevc = false;  // client báo giải mã được HEVC
     std::atomic<int> disp{-1}; // màn hình client muốn xem (TV làm màn hình phụ); -1 = theo cài đặt trên PC
     RECT mon{};                // màn hình đang phát trên desktop ảo (info_mu)
@@ -2266,7 +2275,7 @@ struct Session {
         if (want_hevc && !enc.hevc) logf("Máy này không mã hoá được HEVC, dùng H.264");
         {
             std::lock_guard g(info_mu);
-            enc_name = enc.name, vw = dw, vh = dh, mon = cap.desk;
+            enc_name = enc.name, vw = dw, vh = dh, mon = cap.desk, vdisp = cap.idx, vouts = cap.outs;
         }
         logf("Phát tới %s: %dx%d, %d fps, %d Mbps, %s", peer.c_str(), dw, dh, fps, mbps, enc.name.c_str());
         const size_t nvsz = (size_t)dw * dh * 3 / 2;
@@ -2581,7 +2590,7 @@ struct Session {
                 ws_send(t, 1, R"({"t":"pong","c":)" + (p == string::npos ? string("0") : m.substr(p, q - p)) + R"(,"enc":")" +
                                   jesc(enc_name) + R"(","size":[)" + std::to_string(vw) + "," + std::to_string(vh) + R"(],"q":[)" +
                                   std::to_string(g_width) + "," + std::to_string(g_fps) + "," + std::to_string(g_mbps) + "," +
-                                  (g_hevc ? "1" : "0") + "]}");
+                                  (g_hevc ? "1" : "0") + R"(],"disp":[)" + std::to_string(vdisp) + "," + std::to_string(vouts) + "]}");
             } else if (ty == "quality") {  // iPhone đổi chất lượng: giá trị bất kỳ trong khoảng cho phép
                 const char* key[] = {"w", "fps", "mbps", "hevc"};
                 for (int grp = 0; grp < 4; grp++) {
@@ -4637,6 +4646,19 @@ static int self_test() {
         CHECK(pick_mode(ms, 144, 1920, 1080) == 2);
         CHECK(pick_mode(ms, 144, 3840, 2160) == 4);  // TV 4K, PC không có 4K: lớn nhất cùng tỉ lệ
         CHECK(pick_mode(ms, 60, 1280, 1024) == -1);
+    }
+    {  // màn hình đặt dọc: xoay 90 (thuận chiều kim đồng hồ), 180, 270 độ; ảnh lớn hơn một khối 32 điểm
+        const uint32_t src[6] = {1, 2, 3, 4, 5, 6}, want[3][6] = {{4, 1, 5, 2, 6, 3}, {6, 5, 4, 3, 2, 1}, {3, 6, 2, 5, 1, 4}};
+        for (int r = 1; r <= 3; r++) {
+            uint32_t got[6];
+            rotate_bgra((const uint8_t*)src, 12, 3, 2, r, (uint8_t*)got);
+            CHECK(!memcmp(got, want[r - 1], sizeof got));
+        }
+        std::vector<uint32_t> a(70 * 45), b(a), c(a);
+        for (size_t i = 0; i < a.size(); i++) a[i] = (uint32_t)i;
+        rotate_bgra((uint8_t*)a.data(), 70 * 4, 70, 45, 1, (uint8_t*)b.data());
+        rotate_bgra((uint8_t*)b.data(), 45 * 4, 45, 70, 3, (uint8_t*)c.data());
+        CHECK(a == c);
     }
     CHECK(virtual_name(L"vEthernet (WSL) Hyper-V Virtual Ethernet Adapter") && !virtual_name(L"Ethernet Intel(R) Ethernet Controller"));
     CHECK(is_tailscale("100.100.1.2") && !is_tailscale("100.20.1.1") && !is_tailscale("192.168.0.103"));

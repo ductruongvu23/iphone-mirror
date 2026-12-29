@@ -17,14 +17,18 @@
   * { box-sizing: border-box; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
   html, body { margin: 0; height: 100%; background: #000; color: var(--ink); overflow: hidden;
     font: 14px -apple-system, system-ui, sans-serif; letter-spacing: -0.22px; touch-action: none; }
-  #video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  [hidden] { display: none !important; }
+  #video { position: fixed; left: 50%; top: 50%; width: 100dvw; height: 100dvh; object-fit: contain;
+    transform: translate(-50%, -50%) rotate(calc(var(--rot, 0) * 90deg)); }
+  #video.side { width: 100dvh; height: 100dvw; }  /* xoay 90/270 độ: đổi hai cạnh để hình vẫn đầy màn */
   #touch { position: fixed; inset: 0; }
   .glass { background: var(--track); color: var(--track-ink); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); }
   #bar { position: fixed; top: max(6px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
     display: flex; gap: 4px; padding: 4px; border-radius: 9999px; z-index: 5; }
   #bar button { background: none; border: 0; color: var(--track-ink); font: inherit; font-size: 12px; padding: 7px 12px;
-    border-radius: 9999px; }
+    border-radius: 9999px; white-space: nowrap; }
   #bar button.on { background: var(--pill); color: #fff; }
+  @media (max-width: 440px) { #bar button { padding: 7px; } }  /* điện thoại cầm dọc: đủ chỗ cho mọi nút */
   #hud { position: fixed; left: max(8px, env(safe-area-inset-left)); bottom: 6px; font-size: 12px; letter-spacing: -0.12px;
     color: #f5f5f7; opacity: .7; z-index: 5; pointer-events: none; }
   .key { position: absolute; transform: translate(-50%, -50%); min-width: 52px; height: 52px; padding: 0 12px;
@@ -38,6 +42,9 @@
   #help a { color: var(--link); text-decoration: none; }
   #help input { display: block; width: 100%; margin-top: 12px; padding: 10px 20px; border: 1px solid #86868b; border-radius: 980px;
     background: transparent; color: inherit; font: inherit; -webkit-user-select: text; user-select: text; outline: none; }
+  #help select { float: right; margin-left: 20px; padding: 4px 8px; border: 1px solid #86868b; border-radius: 8px; background: var(--card); color: inherit; font: inherit;
+    font-size: 14px; }
+  #help label { display: block; margin-top: 14px; font-size: 15px; line-height: 30px; }
   #help input:focus { border: 2px solid var(--pill); padding: 9px 19px; }
   #help .err { color: #b64400; font-size: 14px; margin-top: 8px; }
   #help button { color: #fff; background: var(--pill); border: 0; padding: 8px 16px; border-radius: 9999px;
@@ -55,6 +62,9 @@
   <button id="bEdit">Keymap</button>
   <button id="bAdd" hidden>＋</button>
   <button id="bHide">Ẩn phím</button>
+  <button id="bRot">Xoay</button>
+  <button id="bSet">Chất lượng</button>
+  <button id="bBye">Ngắt</button>
 </div>
 <div id="hud"></div>
 <textarea id="kbd" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
@@ -80,7 +90,7 @@ let keymap = JSON.parse(store.get('keymap') || 'null') || DEFAULT_KEYMAP;
 function help(html) { $('#helpBody').innerHTML = html; $('#help').style.display = html ? 'flex' : 'none'; }
 
 // ---------- Video: WebCodecs, giải mã phần cứng, không đệm (giống Moonlight) ----------
-let ws, dec, ts = 0, needKey = true, frames = 0, rtt = 0, enc = '';
+let ws, dec, ts = 0, needKey = true, frames = 0, rtt = 0, enc = '', q = null, disp = [0, 1], bye = false;  // q: [rộng, khung/s, Mbps, HEVC] PC đang dùng; disp: [màn hình đang phát, tổng số]
 function codecFromSps(d) {
   for (let i = 0; i + 7 < d.length; i++)
     if (d[i] === 0 && d[i + 1] === 0 && d[i + 2] === 1 && (d[i + 3] & 31) === 7)
@@ -168,10 +178,11 @@ function connect() {
     if (m.t === 'noaccount') help('PC chưa có tài khoản. Mở Remote Desk trên PC và bấm "Tạo tài khoản".<br><button onclick="location.reload()">Thử lại</button>');
     if (m.t === 'locked') help('Nhập sai quá nhiều lần nên PC tạm khoá. Thử lại sau vài phút.');
     if (m.t === 'hello') { if (m.token) store.set('token', m.token); cred = null; help(''); needKey = true; if (m.keymap) { keymap = m.keymap; renderKeys(); } }
-    if (m.t === 'pong') { rtt = performance.now() - m.c; enc = `${m.enc} ${m.size[0]}×${m.size[1]}`; }
+    if (m.t === 'pong') { rtt = performance.now() - m.c; enc = `${m.enc} ${m.size[0]}×${m.size[1]}`; q = m.q; disp = m.disp || disp; }
   };
   ws.onclose = e => {
     if (dec && dec.state !== 'closed') dec.close(); dec = null;
+    if (bye) return;
     const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
     if (!opened) help('Không kết nối được tới PC. Kiểm tra Remote Desk trên PC đang mở và cùng mạng.<br>' + (ios ? `Lần đầu cần cài chứng chỉ của PC:<br>
       1. <a href="/remote.cer">Tải chứng chỉ</a> rồi vào Cài đặt › Đã tải về hồ sơ › Cài đặt.<br>
@@ -191,10 +202,16 @@ setInterval(() => {
 // ---------- Chạm: trackpad (tương đối) hoặc chạm trực tiếp (tuyệt đối) ----------
 let mode = store.get('mode') || 'trackpad', tp = null;
 const SENS = 2.2;
-function videoPoint(t) { // toạ độ chạm -> 0..1 trên hình (trừ phần viền đen)
-  const r = cv.getBoundingClientRect(), s = Math.min(r.width / cv.width, r.height / cv.height);
-  const w = cv.width * s, h = cv.height * s, x0 = (r.width - w) / 2, y0 = (r.height - h) / 2;
-  return { x: Math.min(1, Math.max(0, (t.clientX - x0) / w)), y: Math.min(1, Math.max(0, (t.clientY - y0) / h)) };
+// Xoay hình theo chiều kim đồng hồ, rot = số lần 90 độ, nhớ cho lần sau. Chuột và chạm đi đúng hướng nhìn thấy trên màn:
+// unrot đổi độ dời trên màn hình thành độ dời trên hình của PC.
+let rot = 0;
+function setRot(r) { rot = r & 3; store.set('rot', rot); cv.style.setProperty('--rot', rot); cv.classList.toggle('side', rot % 2 === 1); }
+const unrot = (x, y) => [[x, y], [y, -x], [-x, -y], [-y, x]][rot];
+function videoPoint(t) { // toạ độ chạm -> 0..1 trên hình (trừ phần viền đen, tính cả góc xoay)
+  const r = cv.getBoundingClientRect(), [dx, dy] = unrot(t.clientX - r.left - r.width / 2, t.clientY - r.top - r.height / 2);
+  const s = rot % 2 ? Math.min(r.height / cv.width, r.width / cv.height) : Math.min(r.width / cv.width, r.height / cv.height);
+  const at = v => Math.min(1, Math.max(0, v / s + .5));
+  return { x: at(dx / cv.width), y: at(dy / cv.height) };
 }
 function center(ts_) { let x = 0, y = 0; for (const t of ts_) { x += t.clientX; y += t.clientY; } return { x: x / ts_.length, y: y / ts_.length }; }
 touch.addEventListener('touchstart', e => {
@@ -209,7 +226,7 @@ touch.addEventListener('touchmove', e => {
   if (!tp) return;
   const c = center(e.touches);
   if (e.touches.length !== tp.n) { tp.last = c; tp.n = e.touches.length; return; }
-  const dx = c.x - tp.last.x, dy = c.y - tp.last.y; tp.last = c; tp.moved += Math.abs(dx) + Math.abs(dy);
+  const [dx, dy] = unrot(c.x - tp.last.x, c.y - tp.last.y); tp.last = c; tp.moved += Math.abs(dx) + Math.abs(dy);
   if (e.touches.length === 1) send({ t: 'r', dx: dx * SENS, dy: dy * SENS });
   else send({ t: 'w', dx: -dx * 4, dy: dy * 4 });
 }, { passive: false });
@@ -298,6 +315,24 @@ $('#bEdit').onclick = () => {
 };
 $('#bAdd').onclick = () => editKey(keymap.length);
 $('#bHide').onclick = () => { keysEl.hidden = !keysEl.hidden; $('#bHide').textContent = keysEl.hidden ? "Hiện phím" : "Ẩn phím"; };
+$('#bRot').onclick = () => setRot(rot + 1);
+$('#bBye').onclick = () => {
+  bye = true; ws?.close();
+  help(`Đã ngắt kết nối.<br><button onclick="location.reload()">Kết nối lại</button>
+    <button onclick="store.set('token', '');location.reload()">Đăng xuất</button>`);
+};
+// Chất lượng hình: PC áp dụng ngay, không phải nối lại (cùng tin "quality" với app iPhone và TV)
+$('#bSet').onclick = () => {
+  if (!q) return;
+  const row = (k, name, cur, list) => `<label>${name}<select onchange="send({ t: 'quality', ${k}: +this.value })">` +
+    (list.some(([v]) => v === cur) ? list : [[cur, cur], ...list]).map(([v, t]) => `<option value="${v}"${v === cur ? ' selected' : ''}>${t}</option>`).join('') + '</select></label>';
+  help('<b>Chất lượng hình</b>' + row('w', 'Độ phân giải', q[0], [[1280, '720p'], [1920, '1080p'], [2560, '1440p'], [0, 'Gốc']]) +
+    row('fps', 'Khung hình/giây', q[1], [30, 60, 90, 120].map(v => [v, v])) +
+    row('mbps', 'Bitrate (Mbps)', q[2], [5, 10, 20, 30, 50].map(v => [v, v])) +
+    (hevcOK ? row('hevc', 'Mã hoá', q[3], [[0, 'H.264'], [1, 'HEVC']]) : '') +
+    (disp[1] > 1 ? row('disp', 'Màn hình', disp[0], [...Array(disp[1])].map((_, i) => [i, i ? 'Thứ ' + (i + 1) : 'Chính'])) : '') +
+    '<button onclick="help(\'\')">Xong</button>');
+};
 const kbd = $('#kbd');
 $('#bKbd').onclick = () => kbd.focus();
 kbd.addEventListener('beforeinput', e => {
@@ -320,7 +355,7 @@ if (matchMedia('(hover: hover) and (pointer: fine)').matches) {  // có chuột 
   for (const id of ['#bMode', '#bKbd', '#bEdit', '#bHide']) $(id).hidden = true;
   keysEl.hidden = true;
   const bFull = document.createElement('button');
-  bFull.textContent = 'Bấm vào hình để điều khiển · giữ Esc để thả chuột';
+  bFull.textContent = 'Bấm vào hình để điều khiển · giữ Esc để thả chuột · Ctrl+Alt+Shift+R: xoay';
   $('#bar').appendChild(bFull);
   const locked = () => document.pointerLockElement === touch;
   const grab = async () => {
@@ -334,7 +369,11 @@ if (matchMedia('(hover: hover) and (pointer: fine)').matches) {  // có chuột 
   });
   touch.addEventListener('mouseup', e => { if (locked()) send({ t: 'k', keys: ['LMB', 'MMB', 'RMB'][e.button] || 'LMB', d: 0 }); });
   touch.addEventListener('contextmenu', e => e.preventDefault());
-  touch.addEventListener('mousemove', e => { if (locked() && (e.movementX || e.movementY)) send({ t: 'r', dx: e.movementX, dy: e.movementY }); });
+  touch.addEventListener('mousemove', e => {
+    if (!locked() || !(e.movementX || e.movementY)) return;
+    const [dx, dy] = unrot(e.movementX, e.movementY);
+    send({ t: 'r', dx, dy });
+  });
   touch.addEventListener('wheel', e => {
     e.preventDefault();
     if (locked()) send({ t: 'w', dy: Math.round(-e.deltaY * (e.deltaMode ? 40 : 1.2)), dx: Math.round(e.deltaX * (e.deltaMode ? 40 : 1.2)) });
@@ -345,19 +384,20 @@ if (matchMedia('(hover: hover) and (pointer: fine)').matches) {  // có chuột 
     const k = keyName(e.code);
     if (!k) return;
     e.preventDefault();
+    if (k === 'R' && e.ctrlKey && e.altKey && e.shiftKey) { if (d && !e.repeat) setRot(rot + 1); return; }  // đang khoá chuột không bấm được nút Xoay
     if (d) held.add(k); else held.delete(k);
     send({ t: 'k', keys: k, d: d ? 1 : 0 });
   };
   addEventListener('keydown', keyEv(true));
   addEventListener('keyup', keyEv(false));
   document.addEventListener('pointerlockchange', () => {
-    bFull.hidden = locked();
+    $('#bar').hidden = locked();  // đang điều khiển: không che hình
     if (!locked()) { for (const k of held) send({ t: 'k', keys: k, d: 0 }); held.clear(); }  // thả chuột: nhả mọi phím đang giữ
   });
 }
 for (const b of document.querySelectorAll('#bar button')) b.addEventListener('touchstart', e => e.stopPropagation());
 
-setMode(mode); renderKeys(); connect();
+setMode(mode); setRot(+store.get('rot') || 0); renderKeys(); connect();
 </script>
 </body>
 </html>

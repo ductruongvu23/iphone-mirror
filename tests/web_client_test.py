@@ -1,0 +1,285 @@
+"""Thử remote_desktop.html trong Chrome/Edge chạy ẩn với một PC giả (HTTPS + WebSocket + hình H.264 thật).
+
+Không gửi chuột phím vào máy đang chạy: PC giả chỉ ghi lại tin nhắn trang gửi đi.
+Chạy: python tests/web_client_test.py      Cần: aiohttp, cryptography, av, numpy, pillow
+"""
+import asyncio, base64, datetime, io, ipaddress, json, pathlib, shutil, ssl, subprocess, sys, tempfile
+
+import aiohttp, av, numpy as np
+from aiohttp import web
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from PIL import Image
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+W, H = 640, 360
+COLORS = {"R": (255, 0, 0), "G": (0, 255, 0), "B": (0, 0, 255), "Y": (255, 255, 0)}  # góc: đỏ trên trái, lục trên phải...
+CORNERS = {0: "RGBY", 1: "BRYG", 2: "YBGR", 3: "GYRB"}  # 4 góc nhìn thấy (trên trái, trên phải, dưới trái, dưới phải) khi xoay
+
+
+def h264_frame():
+    img = np.full((H, W, 3), 128, np.uint8)
+    for c, (y, x) in zip("RGBY", ((0, 0), (0, 1), (1, 0), (1, 1))):
+        img[y * (H - 90) : y * (H - 90) + 90, x * (W - 160) : x * (W - 160) + 160] = COLORS[c]
+    enc = av.CodecContext.create("libx264", "w")
+    enc.width, enc.height, enc.pix_fmt, enc.framerate = W, H, "yuv420p", 30
+    enc.options = {"preset": "ultrafast", "tune": "zerolatency", "x264-params": "keyint=1:colormatrix=bt709"}
+    out = enc.encode(av.VideoFrame.from_ndarray(img, "rgb24").reformat(format="yuv420p", dst_colorspace=1)) + enc.encode(None)
+    return b"\x01" + bytes(out[0])  # byte cờ: khung khoá, H.264
+
+
+class FakePC:
+    def __init__(self):
+        self.msgs, self.auth, self.disps = [], [], [0, 2]
+
+    async def start(self, tmp):
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "RemoteDesk Test")])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        crt = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(1)
+               .not_valid_before(now - datetime.timedelta(1)).not_valid_after(now + datetime.timedelta(9))
+               .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), False)
+               .sign(key, hashes.SHA256()))
+        pem = tmp / "cert.pem"
+        pem.write_bytes(crt.public_bytes(serialization.Encoding.PEM) + key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(pem)
+        self.frame = h264_frame()
+        app = web.Application()
+        app.router.add_get("/", lambda r: web.Response(text=(ROOT / "remote_desktop.html").read_text("utf-8"), content_type="text/html"))
+        app.router.add_get("/ws", self.ws)
+        self.runner = web.AppRunner(app, shutdown_timeout=0.1)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0, ssl_context=ctx)
+        await site.start()
+        self.port = site._server.sockets[0].getsockname()[1]
+
+    async def ws(self, req):
+        s = web.WebSocketResponse()
+        await s.prepare(req)
+        a = json.loads((await s.receive()).data)
+        self.auth.append(a)
+        if a.get("token") != "t" * 64 and (a.get("user"), a.get("pass")) != ("demo", "matkhau12"):
+            await s.send_str('{"t":"badlogin"}')
+            await s.close()
+            return s
+        await s.send_str(json.dumps({"t": "hello", "addrs": [], "token": "t" * 64, "keymap": None}))
+
+        async def video():
+            while not s.closed:
+                await s.send_bytes(self.frame)
+                await asyncio.sleep(0.05)
+
+        task = asyncio.create_task(video())
+        async for m in s:
+            m = json.loads(m.data)
+            if m["t"] == "ping":
+                await s.send_str(json.dumps({"t": "pong", "c": m["c"], "enc": "Giả", "size": [W, H], "q": [1600, 60, 20, 1], "disp": self.disps}))
+            else:
+                self.msgs.append(m)
+        task.cancel()
+        return s
+
+    def take(self):
+        m, self.msgs = self.msgs, []
+        return m
+
+
+class Page:
+    """Một tab Chrome chạy ẩn, điều khiển qua DevTools."""
+
+    def __init__(self, http, ws):
+        self.http, self.ws, self.n = http, ws, 0
+
+    async def cmd(self, method, **params):
+        self.n += 1
+        await self.ws.send_json({"id": self.n, "method": method, "params": params})
+        async for m in self.ws:
+            m = m.json()
+            if m.get("id") == self.n:
+                assert "error" not in m, (method, m["error"])
+                return m["result"]
+
+    async def js(self, code):
+        r = await self.cmd("Runtime.evaluate", expression=code, awaitPromise=True, returnByValue=True, userGesture=True)
+        assert "exceptionDetails" not in r, (code, r["exceptionDetails"])
+        return r["result"].get("value")
+
+    async def until(self, code, what, secs=10):
+        for _ in range(int(secs * 20)):
+            if await self.js(code):
+                return
+            await asyncio.sleep(0.05)
+        raise AssertionError("chờ mãi không thấy: " + what)
+
+    async def shot(self):
+        return np.array(Image.open(io.BytesIO(base64.b64decode((await self.cmd("Page.captureScreenshot"))["data"]))).convert("RGB")).astype(int)
+
+    async def touch(self, *points):
+        """points: các chỗ ngón tay đi qua, rồi nhấc lên."""
+        for i, (x, y) in enumerate(points):
+            await self.cmd("Input.dispatchTouchEvent", type="touchMove" if i else "touchStart", touchPoints=[{"x": x, "y": y}])
+        await self.cmd("Input.dispatchTouchEvent", type="touchEnd", touchPoints=[])
+
+    async def click(self, sel):
+        x, y = await self.js(f"(()=>{{const r=document.querySelector('{sel}').getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]}})()")
+        for t in ("mousePressed", "mouseReleased"):
+            await self.cmd("Input.dispatchMouseEvent", type=t, x=x, y=y, button="left", clickCount=1)
+
+
+def shown(vw, vh, rot):
+    """Khung hình nhìn thấy trên màn vw×vh (giữ tỉ lệ): trái, trên, rộng, cao."""
+    w, h = (H, W) if rot % 2 else (W, H)
+    s = min(vw / w, vh / h)
+    return (vw - w * s) / 2, (vh - h * s) / 2, w * s, h * s
+
+
+def corner_xy(vw, vh, rot, letter):
+    x0, y0, w, h = shown(vw, vh, rot)
+    i = CORNERS[rot].index(letter)
+    return x0 + w * (0.05 if i % 2 == 0 else 0.95), y0 + h * (0.05 if i < 2 else 0.95)
+
+
+async def check_rotation(p, vw, vh, rotate, what):
+    """Xoay đủ một vòng: 4 góc hình phải đúng màu, hình phải đầy màn theo chiều mới."""
+    for rot in (0, 1, 2, 3, 0):
+        await p.js("$('#bar').style.visibility = 'hidden'")  # thanh công cụ mờ đè lên góc hình
+        img = await p.shot()
+        await p.js("$('#bar').style.visibility = ''")
+        for c in "RGBY":
+            x, y = corner_xy(vw, vh, rot, c)
+            got = img[int(y), int(x)]
+            assert abs(got - COLORS[c]).max() < 60, f"{what}: xoay {rot * 90} độ, góc {c} ở ({x:.0f},{y:.0f}) ra màu {got}"
+        await rotate()
+    await p.js("setRot(0)")
+
+
+async def main():
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="rdweb"))
+    pc = FakePC()
+    await pc.start(tmp)
+    exe = next(filter(None, map(shutil.which, ("google-chrome", "chromium", "msedge"))), None) or next(
+        p for p in ("C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")
+        if pathlib.Path(p).exists())
+    chrome = subprocess.Popen([exe, "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={tmp / 'profile'}", "--no-first-run",
+                               "--ignore-certificate-errors", "--window-size=1280,800", "about:blank"], stderr=subprocess.DEVNULL)
+    try:
+        port_file = tmp / "profile" / "DevToolsActivePort"
+        while not port_file.exists() or not port_file.read_text():
+            await asyncio.sleep(0.05)
+        port = port_file.read_text().split()[0]
+        async with aiohttp.ClientSession() as http:
+
+            async def tab(mobile=None):
+                t = await (await http.put(f"http://127.0.0.1:{port}/json/new?about:blank")).json()
+                p = Page(http, await http.ws_connect(t["webSocketDebuggerUrl"], max_msg_size=0))
+                if mobile:
+                    await p.cmd("Emulation.setDeviceMetricsOverride", width=mobile[0], height=mobile[1], deviceScaleFactor=1, mobile=True)
+                    await p.cmd("Emulation.setTouchEmulationEnabled", enabled=True, maxTouchPoints=5)
+                else:
+                    await p.cmd("Emulation.setDeviceMetricsOverride", width=1280, height=720, deviceScaleFactor=1, mobile=False)
+                await p.cmd("Page.enable")
+                await p.cmd("Page.bringToFront")  # tab phía sau không được toàn màn hình, khoá chuột
+                await p.cmd("Page.navigate", url=f"https://127.0.0.1:{pc.port}/")
+                await p.until("document.readyState==='complete' && typeof connect==='function'", "trang tải xong")
+                return p
+
+            # --- máy tính điều khiển máy tính ---
+            p = await tab()
+            await p.until("!!document.querySelector('#lu')", "ô đăng nhập")
+            await p.js("$('#lu').value='demo'; $('#lp').value='sai'; login()")
+            await p.until("$('#helpBody').textContent.includes('Sai tên')", "báo sai mật khẩu")
+            await p.js("$('#lu').value='demo'; $('#lp').value='matkhau12'; login()")
+            await p.until(f"cv.width==={W} && cv.height==={H} && frames>0 && q", "hình đầu tiên")
+            assert await p.js("store.get('token')") == "t" * 64 and await p.js("matchMedia('(hover: hover) and (pointer: fine)').matches")
+            assert not await p.js("$('#bRot').hidden") and await p.js("$('#bKbd').hidden && keysEl.hidden")
+            await check_rotation(p, 1280, 720, lambda: p.click("#bRot"), "máy tính")
+            print("máy tính: nút Xoay đúng cả 4 chiều")
+
+            # chất lượng: hiện đúng giá trị lẻ PC đang dùng, đổi là gửi ngay
+            pc.take()
+            await p.click("#bSet")
+            sel = await p.js("[...document.querySelectorAll('#help select')].map(s=>[s.value,s.options.length])")
+            assert sel[0] == ["1600", 5] and sel[1] == ["60", 4] and sel[-1] == ["0", 2], sel
+            await p.js("(()=>{const s=document.querySelectorAll('#help select');s[1].value='120';s[1].onchange();s[s.length-1].value='1';s[s.length-1].onchange()})()")
+            await asyncio.sleep(0.2)
+            assert pc.take() == [{"t": "quality", "fps": 120}, {"t": "quality", "disp": 1}]
+            await p.js("help('')")
+            print("máy tính: đổi chất lượng và màn hình đúng")
+
+            # khoá chuột: di chuyển theo hướng nhìn thấy, phím tắt xoay không lọt sang PC kia, nhả chuột thì nhả phím
+            await p.cmd("Input.dispatchMouseEvent", type="mouseMoved", x=600, y=400)
+            for t in ("mousePressed", "mouseReleased"):
+                await p.cmd("Input.dispatchMouseEvent", type=t, x=600, y=400, button="left", clickCount=1)
+            await p.until("document.pointerLockElement===touch", "khoá chuột")
+            assert await p.js("getComputedStyle($('#bar')).display") == "none", "thanh công cụ phải ẩn khi đang điều khiển"
+            await asyncio.sleep(0.2)
+            pc.take()
+            for rot, want in enumerate([(30, 10), (10, -30), (-30, -10), (-10, 30)]):
+                await p.js("touch.dispatchEvent(new MouseEvent('mousemove',{movementX:30,movementY:10}))")
+                await asyncio.sleep(0.1)
+                got = pc.take()
+                assert got == [{"t": "r", "dx": want[0], "dy": want[1]}], (rot, got)
+                for t in ("rawKeyDown", "keyUp"):
+                    await p.cmd("Input.dispatchKeyEvent", type=t, code="KeyR", key="R", windowsVirtualKeyCode=82, modifiers=11)
+                await asyncio.sleep(0.1)
+                assert await p.js("rot") == (rot + 1) % 4 and pc.take() == [], "phím tắt xoay"
+            await p.cmd("Input.dispatchKeyEvent", type="rawKeyDown", code="KeyW", key="w", windowsVirtualKeyCode=87)
+            await p.js("document.exitPointerLock()")
+            await p.until("!document.pointerLockElement && !$('#bar').hidden", "nhả chuột")
+            await asyncio.sleep(0.2)
+            assert pc.take() == [{"t": "k", "keys": "W", "d": 1}, {"t": "k", "keys": "W", "d": 0}]
+            print("máy tính: chuột, phím tắt và nhả phím đúng khi xoay")
+
+            # nhớ góc xoay, vào lại bằng khoá thiết bị, ngắt thì không tự nối lại
+            await p.js("setRot(3)")
+            await p.cmd("Page.reload")
+            await asyncio.sleep(0.3)
+            await p.until("typeof rot==='number' && rot===3 && frames>0", "nhớ góc xoay sau khi tải lại")
+            assert pc.auth[-1].get("token") == "t" * 64 and "pass" not in pc.auth[-1]
+            n = len(pc.auth)
+            await p.click("#bBye")
+            await asyncio.sleep(1.5)
+            assert len(pc.auth) == n and "Đã ngắt" in await p.js("$('#helpBody').textContent")
+            print("máy tính: nhớ góc xoay, nút Ngắt đúng")
+
+            # --- điện thoại cầm dọc ---
+            vw, vh = 390, 844
+            p = await tab((vw, vh))
+            await p.until(f"cv.width==={W} && frames>0", "hình trên điện thoại")
+            bar = await p.js("(()=>{const r=$('#bar').getBoundingClientRect();return [r.left,r.right]})()")
+            assert bar[0] >= 0 and bar[1] <= vw, f"thanh công cụ tràn màn điện thoại: {bar}"
+            await p.js("keysEl.hidden=true; setRot(0); setMode('direct')")
+            await check_rotation(p, vw, vh, lambda: p.js("$('#bRot').click()"), "điện thoại")
+            for rot in range(4):
+                await p.js(f"setRot({rot})")
+                for c, (x, y) in {"R": (0, 0), "G": (1, 0), "B": (0, 1), "Y": (1, 1)}.items():
+                    pc.take()
+                    await p.touch(corner_xy(vw, vh, rot, c))
+                    await asyncio.sleep(0.05)
+                    m = pc.take()
+                    assert [k["t"] for k in m] == ["m", "k", "k"], m
+                    assert abs(m[0]["x"] - x) < 0.07 and abs(m[0]["y"] - y) < 0.07, f"chạm góc {c} khi xoay {rot * 90} độ ra {m[0]}"
+            await p.js("setMode('trackpad')")
+            for rot, want in enumerate([(1, 0), (0, -1), (-1, 0), (0, 1)]):  # vuốt sang phải trên màn
+                await p.js(f"setRot({rot})")
+                pc.take()
+                await p.touch((150, 400), (170, 400), (200, 400))
+                await asyncio.sleep(0.05)
+                m = [k for k in pc.take() if k["t"] == "r"]
+                dx, dy = sum(k["dx"] for k in m), sum(k["dy"] for k in m)
+                assert abs(dx - want[0] * 110) < 1 and abs(dy - want[1] * 110) < 1, (rot, dx, dy)
+            print("điện thoại: chạm và trackpad đúng khi xoay")
+    finally:
+        chrome.terminate()
+        chrome.wait()
+        await pc.runner.cleanup()
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("web_client_test OK")
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    asyncio.run(asyncio.wait_for(main(), 60))
