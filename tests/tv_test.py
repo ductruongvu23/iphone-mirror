@@ -59,6 +59,16 @@ class TV:
             await self.adb("shell", "input", "keyevent", "KEYCODE_" + n)
         await asyncio.sleep(.4)
 
+    async def type(self, s, picture=None):
+        """Gõ vào ô đang chọn. Bàn phím trên màn của TV tự mở khi có phím và giữ luôn các mũi tên: đóng nó lại rồi mới đi tiếp."""
+        await self.adb("shell", "input", "text", s)
+        await asyncio.sleep(2)
+        if picture:
+            await self.shot(picture)
+        if b"mInputShown=true" in await self.adb("shell", "dumpsys", "input_method"):
+            await self.key("BACK")
+        await asyncio.sleep(.4)
+
     async def start(self, *extra):
         await self.adb("shell", "am", "force-stop", PKG)
         await self.adb("shell", "am", "start", "-W", "-n", f"{PKG}/.MainActivity", *extra)
@@ -84,7 +94,6 @@ class TV:
             now = "\n".join(html.unescape(t) for t in re.findall(r' text="([^"]+)"', x)) or now
             if all(w in now for w in want):
                 return now
-        await self.shot("loi")
         raise AssertionError(f"chờ {want} mà màn chỉ có:\n{now}")
 
     async def shot(self, name):
@@ -105,6 +114,15 @@ async def until(what, f, wait=20):
 async def main(apk, out):
     out.mkdir(parents=True, exist_ok=True)
     tv = TV(out)
+    try:
+        await steps(tv, apk)
+    except BaseException:
+        await tv.shot("loi")
+        raise
+    print("tv_test OK")
+
+
+async def steps(tv, apk):
     office = GamePC("PC văn phòng", picture(1280, 800, ((60, 110, 190), (250, 190, 150)), [(70, 90, 140), (45, 60, 100), (20, 30, 55)]))
     plain = GamePC("MAY-CHOI-GAME", None)
     with tempfile.TemporaryDirectory() as tmp:
@@ -129,9 +147,10 @@ async def main(apk, out):
     await tv.see("Nhập địa chỉ của PC")  # để trống thì nói rõ thiếu gì
     await tv.shot("them_pc")
     await tv.key("DPAD_UP", "DPAD_UP", "DPAD_UP")
-    for s in (at, "demo", "matkhau12"):
-        await tv.adb("shell", "input", "text", s)
+    for s, name in ((at, "ban_phim"), ("demo", None), ("matkhau12", None)):
+        await tv.type(s, name)
         await tv.key("DPAD_DOWN")
+    await tv.shot("da_dien")
     await tv.key("DPAD_CENTER")
 
     # vào PC: đăng nhập, hình, bàn phím
@@ -217,7 +236,6 @@ async def main(apk, out):
     await tv.shot("pc_ngat")
     await tv.see("Đang bật. Bấm OK để vào.")
     assert (await tv.adb("shell", "pidof", PKG)).strip(), "app đã thoát giữa chừng"
-    print("tv_test OK")
 
 
 if __name__ == "__main__":
