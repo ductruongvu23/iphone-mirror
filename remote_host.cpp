@@ -932,7 +932,11 @@ static bool jnum(const string& m, const char* key, double& v) {
 }
 static string jesc(const string& s) {
     string o;
-    for (char c : s) { if (c == '"' || c == '\\') o += '\\'; if ((unsigned char)c >= 0x20) o += c; }
+    for (char c : s) {
+        if (c == '\n' || c == '\r' || c == '\t') o += '\\', o += c == '\n' ? 'n' : c == '\r' ? 'r' : 't';
+        else if (c == '"' || c == '\\') o += '\\', o += c;
+        else if ((unsigned char)c >= 0x20) o += c;
+    }
     return o;
 }
 
@@ -2199,8 +2203,8 @@ static bool find_offer(const string& id, Offer& o) {
 // Thư mục nhận file từ iPhone: Tải về\Remote Desk.
 static std::filesystem::path recv_dir() {
     PWSTR p = nullptr;
-    std::filesystem::path d = SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &p)) ? std::filesystem::path(p) / L"Remote Desk"
-                                                                                              : std::filesystem::path(g_dir) / L"Nhận từ iPhone";
+    std::filesystem::path d = !g_test && SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &p)) ? std::filesystem::path(p) / L"Remote Desk"
+                                                                                              : std::filesystem::path(g_dir) / L"File nhận được";
     CoTaskMemFree(p);
     std::error_code ec;
     std::filesystem::create_directories(d, ec);
@@ -2210,6 +2214,32 @@ static std::filesystem::path unique_path(const std::filesystem::path& dir, const
     std::filesystem::path f = dir / wide(name), stem = f.stem(), ext = f.extension();
     for (int i = 1; std::filesystem::exists(f); i++) f = dir / (stem.wstring() + L" (" + std::to_wstring(i) + L")" + ext.wstring());
     return f;
+}
+
+// Đọc len byte thân HTTP vào thư mục nhận (ghi .part rồi đổi tên). Trả đường dẫn; rỗng: đứt giữa chừng hoặc đĩa đầy, đã xoá phần dở.
+static std::filesystem::path recv_file(Tls& t, uint64_t len, const string& name, const std::function<void(uint64_t)>& progress = {}) {
+    auto dst = unique_path(recv_dir(), safe_name(name)), part = dst;
+    part += L".part";
+    uint64_t got = 0;
+    bool ok;
+    {
+        std::ofstream f(part, std::ios::binary);
+        while (f && got < len) {
+            if (t.plain.empty() && !t.fill()) break;
+            size_t k = (size_t)std::min<uint64_t>(t.plain.size(), len - got);
+            f.write(t.plain.data(), k);
+            got += k;
+            t.plain.erase(0, k);
+            if (progress) progress(got);
+        }
+        f.close();
+        ok = f && got == len;
+    }
+    std::error_code ec;
+    if (ok) std::filesystem::rename(part, dst, ec);
+    if (ok && !ec) return dst;
+    std::filesystem::remove(part, ec);
+    return {};
 }
 
 // ======================= Phiên điều khiển =======================
@@ -2509,6 +2539,55 @@ static bool launch_game(const string& id) {
     return false;
 }
 
+// ======================= Chép dán chung =======================
+// Chép chữ ở máy này thì dán được ở máy kia và ngược lại, chỉ trong lúc đang có phiên. Bỏ qua mục mà trình quản lý mật khẩu đánh dấu
+// không cho theo dõi. Mọi hàm chạy ở luồng giao diện. shortcut: chỉ chữ; ảnh và file thì dùng Chuyển file.
+#define WM_APP_CLIP (WM_APP + 5)  // lParam: const string* chữ nhận từ máy kia, gửi bằng SendMessage để chép xong mới tới phím dán
+constexpr size_t CLIP_MAX = 256 << 10;
+static std::atomic<bool> g_clip{true};  // cửa sổ điều khiển PC khác: có dùng chung không
+static string g_clip_last;              // chữ vừa gửi đi hoặc vừa nhận về: không gửi vòng lại
+static bool clip_open() {
+    for (int i = 0; i < 10; i++, Sleep(10)) if (OpenClipboard(g_hwnd)) return true;  // app khác đang giữ
+    return false;
+}
+static string clip_get() {
+    if (g_test) return read_file(g_dir + L"\\clip.txt");  // chạy thử: không đụng clipboard thật
+    static const UINT hidden = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+    if (IsClipboardFormatAvailable(hidden) || !IsClipboardFormatAvailable(CF_UNICODETEXT) || !clip_open()) return "";
+    string s;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT))
+        if (auto p = (const wchar_t*)GlobalLock(h)) s = utf8(p), GlobalUnlock(h);
+    CloseClipboard();
+    return s;
+}
+static void clip_set(const string& in) {
+    string s;  // Windows xuống dòng bằng \r\n, iPhone và trình duyệt chỉ \n
+    for (char c : in) if (c != '\r') s += c == '\n' ? "\r\n" : string(1, c);
+    g_clip_last = s;
+    if (g_test) {
+        std::ofstream(std::filesystem::path(g_dir + L"\\clip.txt"), std::ios::binary) << s;
+        PostMessageW(g_hwnd, WM_CLIPBOARDUPDATE, 0, 0);
+        return;
+    }
+    std::wstring w = wide(s);
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t));
+    if (!h) return;
+    memcpy(GlobalLock(h), w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+    GlobalUnlock(h);
+    bool ok = false;
+    if (clip_open()) {
+        EmptyClipboard();
+        ok = SetClipboardData(CF_UNICODETEXT, h);
+        CloseClipboard();
+    }
+    if (!ok) GlobalFree(h);
+}
+static string clip_msg(const string& s) { return R"({"t":"clip","s":")" + jesc(s) + "\"}"; }
+static void clip_recv(const string& m) {  // từ luồng mạng
+    string x;
+    if (jstr(m, "s", x) && !x.empty() && x.size() <= CLIP_MAX * 2 && g_hwnd) SendMessageW(g_hwnd, WM_APP_CLIP, 0, (LPARAM)&x);
+}
+
 struct Session;
 static std::mutex g_cmu;
 static Session* g_current = nullptr;
@@ -2531,6 +2610,7 @@ struct Session {
     int vw = 0, vh = 0, vdisp = 0, vouts = 0;  // cỡ hình đang phát; màn hình thứ mấy trên tổng số
     bool client_hevc = false;  // client báo giải mã được HEVC
     std::atomic<bool> sound{false};  // client đang bật tiếng
+    std::atomic<bool> clip{false};   // client dùng chép dán chung
     std::atomic<int> disp{-1}; // màn hình client muốn xem (TV làm màn hình phụ); -1 = theo cài đặt trên PC
     RECT mon{};                // màn hình đang phát trên desktop ảo (info_mu)
     std::atomic<int> fitw{0}, fith{0};  // kích thước màn hình client (TV): phát vừa đúng, không để TV co giãn
@@ -2757,30 +2837,15 @@ struct Session {
             string cl = header(req, low, "content-length");
             if (cl.empty() || cl.size() > 15 || cl.find_first_not_of("0123456789") != string::npos)
                 return reply("411 Length Required", R"({"error":"length"})");
-            uint64_t len = std::stoull(cl), got = 0;
-            auto dst = unique_path(recv_dir(), safe_name(url_dec(qparam(query, "name"))));
-            auto part = dst;
-            part += L".part";
-            {
-                std::ofstream f(part, std::ios::binary);
-                while (f && got < len) {
-                    if (t.plain.empty() && !t.fill()) break;
-                    size_t k = (size_t)std::min<uint64_t>(t.plain.size(), len - got);
-                    f.write(t.plain.data(), k);
-                    got += k;
-                    t.plain.erase(0, k);
-                }
-                if (!f) got = UINT64_MAX;  // không ghi được (đĩa đầy)
-            }
-            std::error_code ec;
-            if (got == len) std::filesystem::rename(part, dst, ec);
-            string name = utf8(dst.filename().wstring());
-            if (got != len || ec) {
-                std::filesystem::remove(part, ec);
-                logf("Nhận \"%s\" từ iPhone không trọn vẹn, đã bỏ", name.c_str());
+            uint64_t len = std::stoull(cl);
+            string name = url_dec(qparam(query, "name"));
+            auto dst = recv_file(t, len, name);
+            if (dst.empty()) {
+                logf("Nhận \"%s\" không trọn vẹn, đã bỏ", name.c_str());
                 return reply("400 Bad Request", R"({"error":"incomplete"})");
             }
-            logf("Đã nhận \"%s\" (%s) từ iPhone, lưu trong Tải về\\Remote Desk", name.c_str(), human(len).c_str());
+            name = utf8(dst.filename().wstring());
+            logf("Đã nhận \"%s\" (%s), lưu trong Tải về\\Remote Desk", name.c_str(), human(len).c_str());
             last_file(L"Vừa nhận " + wide(name) + L" (" + wide(human(len)) + L")");
             return reply("200 OK", R"({"ok":true,"name":")" + jesc(name) + "\"}");
         }
@@ -2798,7 +2863,7 @@ struct Session {
                 ok = t.send(b.data(), (size_t)f.gcount());
                 if (ok) sent += f.gcount();
             }
-            logf(sent == o.size ? "Đã gửi \"%s\" tới iPhone" : "Gửi \"%s\" tới iPhone bị ngắt giữa chừng", o.name.c_str());
+            logf(sent == o.size ? "Đã gửi xong \"%s\"" : "Gửi \"%s\" bị ngắt giữa chừng", o.name.c_str());
             return;
         }
         if (method == "GET" && path == "/art") {  // ảnh bìa game cho màn chọn game trên TV
@@ -2857,8 +2922,9 @@ struct Session {
         if (jnum(m, "disp", dv) && dv >= 0 && dv < 16) disp = (int)dv;
         double fw, fh;
         if (jnum(m, "fw", fw) && jnum(m, "fh", fh) && fw >= 320 && fh >= 240 && fw <= 7680 && fh <= 4320) fitw = (int)fw, fith = (int)fh;
-        size_t av = jfind(m, "audio");
+        size_t av = jfind(m, "audio"), cv = jfind(m, "clip");
         sound = av != string::npos && m.compare(av, 4, "true") == 0;
+        clip = cv != string::npos && m.compare(cv, 4, "true") == 0;
         size_t mv = jfind(m, "match");
         match = mv != string::npos && m.compare(mv, 4, "true") == 0;
         size_t uv = jfind(m, "udp");
@@ -2955,6 +3021,10 @@ struct Session {
                     logf("TV có tay cầm nhưng PC chưa cài ViGEmBus (driver tay cầm ảo): tải ở github.com/nefarius/ViGEmBus/releases");
                     ws_send(t, 1, R"({"t":"nopad"})");
                 } else if (first && pad.serial) logf("Đã cắm tay cầm Xbox ảo cho TV");
+            } else if (ty == "clip") {
+                double on;
+                if (jnum(m, "on", on)) clip = on != 0;
+                else if (clip) clip_recv(m);
             } else if (ty == "audio") {
                 double on;
                 if (jnum(m, "on", on)) sound = on != 0;
@@ -3042,7 +3112,7 @@ static void udp_loop() {
 // PC gửi file: báo iPhone đang kết nối, iPhone tự tải về qua GET /file. Chạy ở luồng riêng: gửi tin có thể chờ luồng hình.
 static void offer_files(std::vector<std::wstring> paths) {
     std::lock_guard g(g_cmu);  // giữ g_current sống trong lúc gửi
-    if (!g_current) { logf("Chưa có iPhone nào đang kết nối để gửi file"); return; }
+    if (!g_current) { logf("Chưa có máy nào đang kết nối để gửi file"); return; }
     for (auto& p : paths) {
         std::error_code ec;
         if (!std::filesystem::is_regular_file(p, ec)) { logf("Bỏ qua thư mục %s: chỉ gửi được file", utf8(p).c_str()); continue; }
@@ -3055,8 +3125,8 @@ static void offer_files(std::vector<std::wstring> paths) {
             g_offers[id] = o;
         }
         ws_send(g_current->t, 1, R"({"t":"file","id":")" + id + R"(","name":")" + jesc(o.name) + R"(","size":)" + std::to_string(o.size) + "}");
-        logf("Đang gửi \"%s\" (%s) tới iPhone", o.name.c_str(), human(o.size).c_str());
-        last_file(L"Đã mời iPhone tải " + wide(o.name) + L" (" + wide(human(o.size)) + L")");
+        logf("Đang gửi \"%s\" (%s) sang máy đang kết nối", o.name.c_str(), human(o.size).c_str());
+        last_file(L"Đang gửi " + wide(o.name) + L" (" + wide(human(o.size)) + L")");
     }
 }
 
@@ -3487,6 +3557,7 @@ static void load_settings() {
     g_autoupdate = GetPrivateProfileIntW(L"app", L"autoupdate", 1, ini.c_str()) != 0;  // 0: chỉ báo, không tự cài
     g_remote = GetPrivateProfileIntW(L"net", L"remote", 0, ini.c_str()) != 0;
     g_sound = GetPrivateProfileIntW(L"view", L"sound", 1, ini.c_str()) != 0;
+    g_clip = GetPrivateProfileIntW(L"view", L"clip", 1, ini.c_str()) != 0;
     wchar_t b[300];
     GetPrivateProfileStringW(L"net", L"ddns", L"", b, 300, ini.c_str());
     g_ddns = ddns_norm(utf8(b));
@@ -3507,6 +3578,7 @@ static void save_settings() {
     WritePrivateProfileStringW(L"stream", L"display", std::to_wstring(g_disp).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"net", L"remote", g_remote ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"view", L"sound", g_sound ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"view", L"clip", g_clip ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"vnc", L"addr", wide(g_vnc_addr).c_str(), ini.c_str());
     string vp = dpapi(g_vnc_pass, true);
     WritePrivateProfileStringW(L"vnc", L"pass", wide(hexs((const uint8_t*)vp.data(), vp.size())).c_str(), ini.c_str());
@@ -3917,7 +3989,7 @@ static void refresh_status() {
     }
     {
         std::lock_guard g(g_lastfmu);
-        set_text(h_sendhint, !live ? L"Chỉ gửi được khi iPhone đang kết nối." : !g_lastfile.empty() ? g_lastfile : L"Thả file vào đây hoặc bấm Chọn file.");
+        set_text(h_sendhint, !live ? L"Chỉ gửi được khi có iPhone hoặc PC đang kết nối." : !g_lastfile.empty() ? g_lastfile : L"Thả file vào đây hoặc bấm Chọn file.");
     }
     int dot = live ? 2 : acc ? 1 : 0;
     if (dot != g_dot) g_dot = dot, InvalidateRect(g_hwnd, nullptr, FALSE);
@@ -4694,7 +4766,7 @@ static void unrotate(double& x, double& y, int rot) {
 enum { VM_OPEN, VM_LIVE, VM_LOST, VM_END };
 enum { VE_RETRY, VE_FAIL, VE_LOGIN, VE_CERT };  // phiên kết thúc: tự nối lại / báo lỗi / hỏi tài khoản / hỏi tin chứng chỉ mới
 constexpr int VIEW_BAR = 48, VIEW_MIN = 622;  // thanh công cụ: cao, và rộng tối thiểu để đủ nút
-struct View {
+struct View : std::enable_shared_from_this<View> {
     string pass;  // mật khẩu vừa gõ, xoá khi PC kia đã cấp khoá thiết bị
     Player play;
     Speaker speaker;  // của luồng mạng
@@ -4706,6 +4778,8 @@ struct View {
     SOCKET s = INVALID_SOCKET;
     std::mutex im;  // các trường dưới: luồng mạng ghi, luồng giao diện đọc
     Pc pc;
+    std::wstring note;        // tình hình gửi, nhận file: hiện thay dòng thông số tới note_until
+    ULONGLONG note_until = 0;
     std::wstring status = L"Đang kết nối…";
     string enc;
     int vw = 0, vh = 0, q[4] = {-1, -1, -1, -1}, disp[2] = {0, 1}, ping = 0;
@@ -4762,47 +4836,117 @@ static void view_status(View& v, const std::wstring& s) {
     InvalidateRect(v.hwnd, nullptr, FALSE);
 }
 
+// Nối TLS tới PC đã lưu, chỉ nhận đúng chứng chỉ đã ghim. Cùng địa chỉ 192.168.x.x ở mạng khác có thể là máy lạ: sai chứng chỉ thì
+// thử các địa chỉ còn lại. t rỗng: không nối được; strange: có máy trả lời nhưng sai chứng chỉ.
+struct Dial {
+    SOCKET s = INVALID_SOCKET;
+    std::unique_ptr<Tls> t;
+    string used, cert;
+    bool strange = false;
+    Dial() = default;
+    Dial(Dial&&) = default;
+    ~Dial() {
+        if (s != INVALID_SOCKET && t) closesocket(s);
+    }
+};
+static Dial dial(const Pc& pc) {
+    Dial d;
+    for (auto to = pc_targets(pc); !to.empty(); std::erase(to, d.used)) {
+        d.s = connect_any(to, d.used, 6000);
+        if (d.s == INVALID_SOCKET) break;
+        DWORD ms = 15000;  // PC kia trả pong mỗi giây: im 15 giây là mất kết nối
+        setsockopt(d.s, SOL_SOCKET, SO_SNDTIMEO, (char*)&ms, sizeof ms);
+        setsockopt(d.s, SOL_SOCKET, SO_RCVTIMEO, (char*)&ms, sizeof ms);
+        d.t = std::make_unique<Tls>(d.s, true);
+        if (d.t->handshake()) {
+            d.cert = d.t->peer_hash();
+            if (!d.cert.empty() && (pc.cert.empty() || pc.cert == d.cert)) return d;
+            d.strange = true;
+        }
+        d.t.reset(), closesocket(d.s), d.s = INVALID_SOCKET;
+    }
+    return d;
+}
+
+static void view_note(View& v, const std::wstring& s) {
+    std::lock_guard g(v.im);
+    v.note = s, v.note_until = GetTickCount64() + 6000;
+}
+// File giữa hai PC: mỗi file một kết nối riêng như app iPhone, không chặn hình. Đóng cửa sổ giữa chừng thì vẫn gửi, tải cho xong.
+static string http_head(Tls& t, const string& rq) {  // gửi yêu cầu (nếu có), đọc phần đầu trả lời; rỗng: đứt kết nối
+    if (!rq.empty() && !t.send(rq.data(), rq.size())) return "";
+    size_t e;
+    while ((e = t.plain.find("\r\n\r\n")) == string::npos) if (t.plain.size() > 16384 || !t.fill()) return "";
+    string h = t.plain.substr(0, e + 2);
+    t.plain.erase(0, e + 4);
+    return h;
+}
+static void view_upload(std::shared_ptr<View> v, std::vector<std::wstring> paths) {
+    const Pc pc = v->snap();
+    for (auto& p : paths) {
+        std::error_code ec;
+        std::filesystem::path path(p);
+        std::wstring name = path.filename().wstring();
+        if (!std::filesystem::is_regular_file(path, ec)) {
+            view_note(*v, L"Chỉ gửi được file, bỏ qua thư mục " + name);
+            continue;
+        }
+        uint64_t size = std::filesystem::file_size(path, ec), sent = 0;
+        std::ifstream f(path, std::ios::binary);
+        Dial d = f ? dial(pc) : Dial();
+        bool ok = false;
+        if (d.t) {
+            string rq = "POST /upload?name=" + url_enc(utf8(name)) + " HTTP/1.1\r\nHost: " + d.used + "\r\nX-Token: " + pc.token + "\r\nContent-Length: " +
+                        std::to_string(size) + "\r\n\r\n";
+            ok = d.t->send(rq.data(), rq.size());
+            std::vector<char> b(1 << 16);
+            while (ok && sent < size && (f.read(b.data(), b.size()) || f.gcount())) {
+                ok = d.t->send(b.data(), (size_t)f.gcount()), sent += f.gcount();
+                view_note(*v, L"Đang gửi " + name + L": " + std::to_wstring(sent * 100 / size) + L"%");
+            }
+            ok = ok && sent == size && http_head(*d.t, "").starts_with("HTTP/1.1 200");
+        }
+        view_note(*v, ok ? L"Đã gửi " + name + L" vào Tải về\\Remote Desk của PC kia" : L"Không gửi được " + name);
+        logf(ok ? "Đã gửi \"%s\" (%s) sang PC kia" : "Gửi \"%s\" (%s) sang PC kia không được", utf8(name).c_str(), human(size).c_str());
+    }
+}
+static void view_download(std::shared_ptr<View> v, string id, string name) {
+    const Pc pc = v->snap();
+    Dial d = dial(pc);
+    std::filesystem::path dst;
+    string head = d.t ? http_head(*d.t, "GET /file?id=" + url_enc(id) + " HTTP/1.1\r\nHost: " + d.used + "\r\nX-Token: " + pc.token + "\r\n\r\n") : "";
+    string cl = header(head, lower(head), "content-length");
+    if (head.starts_with("HTTP/1.1 200") && !cl.empty() && cl.size() < 16 && cl.find_first_not_of("0123456789") == string::npos) {
+        uint64_t len = std::stoull(cl);
+        dst = recv_file(*d.t, len, name, [&](uint64_t got) { view_note(*v, L"Đang nhận " + wide(name) + L": " + std::to_wstring(got * 100 / std::max<uint64_t>(1, len)) + L"%"); });
+    }
+    std::wstring got = dst.filename().wstring();
+    view_note(*v, dst.empty() ? L"Không nhận được " + wide(name) : L"Đã nhận " + got + L", lưu trong Tải về\\Remote Desk");
+    if (dst.empty()) logf("Tải \"%s\" từ PC kia không được", name.c_str());
+    else logf("Đã nhận \"%s\" từ PC kia, lưu trong Tải về\\Remote Desk", utf8(got).c_str()), last_file(L"Vừa nhận " + got);
+}
+
 // Một phiên tới PC kia; trả VE_*. was_live: lần trước đã có hình, nên không nối được thì cứ thử tiếp thay vì báo lỗi.
 static int view_session(View& v, std::wstring& why, bool was_live) {
     const Pc pc = v.snap();
-    auto to = pc_targets(pc);
-    string used, h;
-    std::unique_ptr<Tls> t;
-    SOCKET s = INVALID_SOCKET;
-    bool strange = false;
-    for (;;) {  // cùng địa chỉ 192.168.x.x ở mạng khác có thể là máy lạ: sai chứng chỉ thì thử địa chỉ còn lại trước khi hỏi
-        t.reset();
-        if (s != INVALID_SOCKET) closesocket(s);
-        s = to.empty() ? INVALID_SOCKET : connect_any(to, used, 6000);
-        {
-            std::lock_guard g(v.sm);
-            v.s = s;
-        }
-        if (s == INVALID_SOCKET || v.stop) break;
-        t = std::make_unique<Tls>(s, true);
-        DWORD ms = 15000;
-        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (char*)&ms, sizeof ms);
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&ms, sizeof ms);  // PC kia trả pong mỗi giây: im 15 giây là mất kết nối
-        if (t->handshake()) {
-            h = t->peer_hash();
-            if (!h.empty() && (pc.cert.empty() || pc.cert == h)) break;
-            strange = true;
-        }
-        std::erase(to, used);
+    Dial d = dial(pc);
+    SOCKET s = d.s;
+    auto& t = d.t;
+    const string &used = d.used, &h = d.cert;
+    {
+        std::lock_guard g(v.sm);
+        v.s = s;
     }
-    struct Closer {  // mọi đường thoát: đóng socket sau khi luồng giao diện không còn thấy nó
+    struct Closer {  // mọi đường thoát: luồng giao diện không còn thấy socket sắp đóng
         View& v;
-        SOCKET s;
         ~Closer() {
-            {
-                std::lock_guard g(v.sm);
-                v.s = INVALID_SOCKET;
-            }
-            if (s != INVALID_SOCKET) closesocket(s);
+            std::lock_guard g(v.sm);
+            v.s = INVALID_SOCKET;
         }
-    } closer{v, s};
-    if (s == INVALID_SOCKET) {
-        if (strange) return VE_CERT;
+    } closer{v};
+    if (v.stop) return VE_RETRY;
+    if (!t) {
+        if (d.strange) return VE_CERT;
         why = L"Không kết nối được tới " + v.who() +
               L". Kiểm tra PC đó đang bật, Remote Desk đang mở, và hai máy cùng mạng (hoặc PC đó đã bật \"Từ Internet\" hay Tailscale).";
         return was_live ? VE_RETRY : VE_FAIL;
@@ -4811,18 +4955,16 @@ static int view_session(View& v, std::wstring& why, bool was_live) {
     BCryptGenRandom(nullptr, rk, sizeof rk, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
     string rq = "GET /ws HTTP/1.1\r\nHost: " + used + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " +
                 b64(rk, sizeof rk) + "\r\n\r\n";
-    if (!t->send(rq.data(), rq.size())) return VE_RETRY;
-    size_t e;
-    while ((e = t->plain.find("\r\n\r\n")) == string::npos) if (t->plain.size() > 16384 || !t->fill()) return VE_RETRY;
-    if (!t->plain.starts_with("HTTP/1.1 101")) return why = L"Máy ở địa chỉ này không phải Remote Desk.", VE_FAIL;
-    t->plain.erase(0, e + 4);
+    string head = http_head(*t, rq);
+    if (head.empty()) return VE_RETRY;
+    if (!head.starts_with("HTTP/1.1 101")) return why = L"Máy ở địa chỉ này không phải Remote Desk.", VE_FAIL;
     MONITORINFO mi{sizeof mi};
     GetMonitorInfoW(MonitorFromWindow(v.hwnd, MONITOR_DEFAULTTONEAREST), &mi);
     int fw = mi.rcMonitor.right - mi.rcMonitor.left, fh = mi.rcMonitor.bottom - mi.rcMonitor.top;
     if (pc.rot & 1) std::swap(fw, fh);
     static const bool hevc = Player::find(true);
     string auth = R"({"token":")" + pc.token + "\"" + (v.pass.empty() ? "" : R"(,"user":")" + jesc(pc.user) + R"(","pass":")" + jesc(v.pass) + "\"") +
-                  R"(,"hevc":)" + (hevc ? "true" : "false") + R"(,"audio":)" + (g_sound ? "true" : "false") + R"(,"fw":)" + std::to_string(fw) + R"(,"fh":)" + std::to_string(fh) + "}";
+                  R"(,"hevc":)" + (hevc ? "true" : "false") + R"(,"audio":)" + (g_sound ? "true" : "false") + R"(,"clip":)" + (g_clip ? "true" : "false") + R"(,"fw":)" + std::to_string(fw) + R"(,"fh":)" + std::to_string(fh) + "}";
     if (!ws_send(*t, 1, auth)) return VE_RETRY;
     SecureZeroMemory(auth.data(), auth.size());
 
@@ -4900,6 +5042,11 @@ static int view_session(View& v, std::wstring& why, bool was_live) {
             int sz[2] = {};
             ints("size", sz, 2), ints("q", v.q, 4), ints("disp", v.disp, 2);
             v.vw = sz[0], v.vh = sz[1];
+        } else if (ty == "clip") {
+            if (g_clip) clip_recv(m);
+        } else if (ty == "file") {  // PC kia gửi file sang: tải về ở luồng riêng
+            string id, name;
+            if (auto me = v.weak_from_this().lock(); me && jstr(m, "id", id) && jstr(m, "name", name)) std::thread(view_download, me, id, name).detach();
         } else if (ty == "badlogin") {
             end = VE_LOGIN;
             break;
@@ -5050,6 +5197,16 @@ static LRESULT CALLBACK view_hook(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION && g_view && g_view->live && GetForegroundWindow() == g_view->hwnd && view_key(*g_view, k->vkCode, wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN)) return 1;
     return CallNextHookEx(nullptr, code, wp, lp);
 }
+static std::vector<std::wstring> dropped(HDROP d) {  // file kéo thả vào cửa sổ
+    std::vector<std::wstring> f;
+    for (UINT i = 0, n = DragQueryFileW(d, 0xFFFFFFFF, nullptr, 0); i < n; i++) {
+        std::wstring b(DragQueryFileW(d, i, nullptr, 0) + 1, 0);
+        b.resize(DragQueryFileW(d, i, b.data(), (UINT)b.size()));
+        f.push_back(b);
+    }
+    DragFinish(d);
+    return f;
+}
 static LRESULT CALLBACK video_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     View* v = g_view.get();
     if (!v || v->video != h) return DefWindowProcW(h, msg, wp, lp);
@@ -5072,6 +5229,7 @@ static LRESULT CALLBACK video_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     };
     switch (msg) {
     case WM_ERASEBKGND: return 1;
+    case WM_DROPFILES: std::thread(view_upload, v->shared_from_this(), dropped((HDROP)wp)).detach(); return 0;
     case WM_PAINT: ValidateRect(h, nullptr), v->play.redraw(); return 0;
     case WM_SIZE: v->play.redraw(), view_clip(*v); return 0;
     case WM_SETCURSOR:  // con trỏ của PC kia đã có trong hình
@@ -5165,11 +5323,36 @@ static void view_menu(View& v) {
         for (int i = 0; i < std::min(disp[1], 8); i++) d.push_back({i ? L"Thứ " + std::to_wstring(i + 1) : L"Chính", i});
         group(L"Màn hình", "disp", disp[0], d);
     }
+    constexpr UINT CLIP = 900;
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (g_clip ? MF_CHECKED : 0), CLIP, L"Chép dán chung giữa hai máy");
     RECT r;
     GetWindowRect(GetDlgItem(v.hwnd, ID_VQUAL), &r);
     UINT c = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, r.left, r.bottom + 4, 0, v.hwnd, nullptr);
     DestroyMenu(menu);
+    if (c == CLIP) {
+        g_clip = !g_clip;
+        v.say(string(R"({"t":"clip","on":)") + (g_clip ? "1}" : "0}"));
+        save_settings();
+    }
     if (c && c <= all.size()) v.say(all[c - 1].msg);
+}
+static void clip_changed() {  // clipboard máy này vừa đổi: gửi cho phiên nào đang dùng chép dán chung
+    bool out = g_clip && g_view && g_view->live, in;
+    {
+        std::lock_guard g(g_cmu);
+        in = g_current && g_current->clip;
+    }
+    if (!out && !in) return;
+    string s = clip_get();
+    if (s.empty() || s.size() > CLIP_MAX || s == g_clip_last) return;
+    g_clip_last = s;
+    string m = clip_msg(s);
+    if (out) g_view->say(m);
+    if (in) std::thread([m] {  // gửi có thể chờ luồng hình
+        std::lock_guard g(g_cmu);
+        if (g_current && g_current->clip) ws_send(g_current->t, 1, m);
+    }).detach();
 }
 static void pc_connect(Pc pc, const wchar_t* err = nullptr);
 static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -5205,6 +5388,7 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             swprintf(mb, 16, L"%.1f", (b - v->pb) * 8 / 1e6);
             s = std::to_wstring(f - v->pf) + L" khung/s  ·  " + std::to_wstring(v->ping) + L" ms  ·  " + mb + L" Mbps";
             if (v->vw) s += L"  ·  " + std::to_wstring(v->vw) + L"×" + std::to_wstring(v->vh);
+            if (GetTickCount64() < v->note_until) s = v->note;
         }
         v->pf = f, v->pb = b;
         set_text(v->info, s);
@@ -5231,6 +5415,7 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == VM_OPEN) {  // mỗi lần nối dùng cửa sổ hình mới: một cửa sổ chỉ gắn được một swap chain
             HWND old = v->video;
             HWND x = CreateWindowExW(0, L"RemoteDeskVideo", L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 10, 10, h, nullptr, GetModuleHandleW(nullptr), nullptr);
+            DragAcceptFiles(x, TRUE);  // kéo file thả vào hình: gửi sang PC kia
             v->play.rot = v->rot;
             bool ok = v->play.open(x);
             v->video = x;
@@ -5246,6 +5431,7 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (v->game) view_game(*v, true);  // nối lại: đăng ký chuột cho cửa sổ hình mới
             if (GetForegroundWindow() == h) SetFocus(v->video);
             SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);  // xem phim, họp: màn hình máy này không tự tắt
+            g_clip_last.clear(), clip_changed();                           // chữ đã chép từ trước khi kết nối cũng dán được bên kia
             return 0;
         }
         if (wp == VM_LOST || wp == VM_END) {
@@ -5496,6 +5682,8 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_APP_LOG: append_logs(); return 0;
     case WM_APP_SET: apply_setting((int)wp, (int)lp); return 0;
+    case WM_APP_CLIP: clip_set(*(const string*)lp); return 0;
+    case WM_CLIPBOARDUPDATE: clip_changed(); return 0;
     case WM_TIMER: refresh_status(); return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paint(h); return 0;
@@ -5554,15 +5742,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_DROPFILES: {  // kéo file vào cửa sổ: gửi tới iPhone
-        HDROP d = (HDROP)wp;
-        std::vector<std::wstring> f;
-        for (UINT i = 0, n = DragQueryFileW(d, 0xFFFFFFFF, nullptr, 0); i < n; i++) {
-            std::wstring b(DragQueryFileW(d, i, nullptr, 0) + 1, 0);
-            b.resize(DragQueryFileW(d, i, b.data(), (UINT)b.size()));
-            f.push_back(b);
-        }
-        DragFinish(d);
-        std::thread(offer_files, f).detach();
+        std::thread(offer_files, dropped((HDROP)wp)).detach();
         return 0;
     }
     case WM_SETTINGCHANGE:
@@ -5684,13 +5864,13 @@ static void run_ui() {
 
     // Chuyển file: kéo file vào cửa sổ (trang nào cũng được) hoặc chọn file; file iPhone gửi lên nằm trong Tải về\Remote Desk
     g_mkpage = PG_FILES;
-    page_title(L"Chuyển file", L"Gửi file qua lại với iPhone đang kết nối.");
+    page_title(L"Chuyển file", L"Gửi file qua lại với iPhone hoặc PC đang kết nối.");
     card({X0, 96, X1, 268}, 1, 16, true);
-    label(L"Kéo file vào cửa sổ này để gửi tới iPhone", X0 + 2, 166, X1 - X0 - 4, 22, F_BODY, R_INK, R_CANVAS, SS_CENTER);
+    label(L"Kéo file vào cửa sổ này để gửi sang máy đang kết nối", X0 + 2, 166, X1 - X0 - 4, 22, F_BODY, R_INK, R_CANVAS, SS_CENTER);
     h_send = ctl(L"BUTTON", L"Chọn file…", WS_TABSTOP | BS_OWNERDRAW, (X0 + X1) / 2 - 60, 198, 120, 32, ID_SEND, F_SMALL, R_BLUE, R_CANVAS);
-    h_sendhint = label(L"Chỉ gửi được khi iPhone đang kết nối.", X0 + 2, 238, X1 - X0 - 4, 18, F_CAPTION, R_SLATE, R_CANVAS, SS_CENTER);
+    h_sendhint = label(L"Chỉ gửi được khi có iPhone hoặc PC đang kết nối.", X0 + 2, 238, X1 - X0 - 4, 18, F_CAPTION, R_SLATE, R_CANVAS, SS_CENTER);
     card({X0, 288, X1, 344});
-    label(L"File iPhone gửi lên", X0 + 20, 296, 360, 20, F_BODY, R_INK, R_CARD);
+    label(L"File nhận được", X0 + 20, 296, 360, 20, F_BODY, R_INK, R_CARD);
     label(L"Lưu trong Tải về\\Remote Desk", X0 + 20, 318, 360, 18, F_CAPTION, R_SLATE, R_CARD);
     ctl(L"BUTTON", L"Mở thư mục", WS_TABSTOP | BS_OWNERDRAW, BTN_X, 300, 136, 32, ID_RECVDIR, F_SMALL, R_INK, R_CARD);
 
@@ -5725,6 +5905,7 @@ static void run_ui() {
     refresh_status();
     SetTimer(g_hwnd, 1, 1000, nullptr);
     DragAcceptFiles(g_hwnd, TRUE);
+    if (!g_test) AddClipboardFormatListener(g_hwnd);
     std::thread(pc_probe_loop).detach();
     if (g_test) SetWindowPos(g_hwnd, nullptr, GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 2000, 100, 0, 0,
                              SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -5748,6 +5929,35 @@ static int self_test() {
     CHECK(jstr(R"({"s":"\"t\":\"x","t":"k"})", "t", s) && s == "k");
     CHECK(!jstr(R"({"user":"\uzzzz"})", "user", s) && !jstr(R"({"user":"\u12"})", "user", s));  // tin chưa xác thực không làm sập app
     CHECK(jnum(R"({"t":"m","x":0.25})", "x", d) && d == 0.25 && !jnum(R"({"x":"a"})", "x", d));
+    CHECK(jstr("{\"s\":\"" + jesc("a\"b\\\n\té\r\x01") + "\"}", "s", s) && s == "a\"b\\\n\té\r");
+    {  // chép dán: clipboard thật, nhưng trong một window station riêng nên không đụng clipboard của người đang dùng máy
+        bool ok = false, made = false;
+        HWINSTA old = GetProcessWindowStation(), ws = CreateWindowStationW(nullptr, 0, WINSTA_ALL_ACCESS, nullptr);
+        if (ws && SetProcessWindowStation(ws)) {
+            HDESK dk = CreateDesktopW(L"rdtest", nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+            std::thread([&] {
+                if (!dk || !SetThreadDesktop(dk)) return;
+                made = true;
+                g_hwnd = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+                clip_set("một\nhai\r\nba");
+                ok = clip_get() == "một\r\nhai\r\nba" && g_clip_last == "một\r\nhai\r\nba";
+                if (clip_open()) {  // mục của trình quản lý mật khẩu: không được đọc
+                    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4);
+                    SetClipboardData(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"), h);
+                    CloseClipboard();
+                }
+                ok &= clip_get().empty();
+                DestroyWindow(g_hwnd);
+                g_hwnd = nullptr;
+            }).join();
+            SetProcessWindowStation(old);
+            if (dk) CloseDesktop(dk);
+        }
+        if (ws) CloseWindowStation(ws);
+        g_clip_last.clear();
+        if (!made) printf("chép dán: không tạo được window station riêng, bỏ qua\n");
+        else CHECK(ok);
+    }
     // Điều khiển: chỉ dựng INPUT, không gửi
     std::vector<INPUT> in;
     CHECK(combo("ctrl+shift+esc", true, in) && in.size() == 3 && in[0].ki.wVk == 17 && in[2].ki.wVk == 27 && !(in[0].ki.dwFlags & KEYEVENTF_KEYUP));

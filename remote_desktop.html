@@ -90,7 +90,7 @@ let keymap = JSON.parse(store.get('keymap') || 'null') || DEFAULT_KEYMAP;
 function help(html) { $('#helpBody').innerHTML = html; $('#help').style.display = html ? 'flex' : 'none'; }
 
 // ---------- Video: WebCodecs, giải mã phần cứng, không đệm (giống Moonlight) ----------
-let ws, dec, ts = 0, needKey = true, frames = 0, rtt = 0, enc = '', q = null, disp = [0, 1], bye = false;  // q: [rộng, khung/s, Mbps, HEVC] PC đang dùng; disp: [màn hình đang phát, tổng số]
+let ws, dec, ts = 0, needKey = true, frames = 0, rtt = 0, enc = '', q = null, disp = [0, 1], bye = false, clip = '';  // q: [rộng, khung/s, Mbps, HEVC] PC đang dùng; disp: [màn hình đang phát, tổng số]
 function codecFromSps(d) {
   for (let i = 0; i + 7 < d.length; i++)
     if (d[i] === 0 && d[i + 1] === 0 && d[i + 2] === 1 && (d[i + 3] & 31) === 7)
@@ -190,7 +190,7 @@ function connect() {
   let opened = false;
   ws.onopen = () => {
     opened = true;
-    ws.send(JSON.stringify({ token: store.get('token') || undefined, user: cred?.user, pass: cred?.pass, hevc: hevcOK, audio: sound }));
+    ws.send(JSON.stringify({ token: store.get('token') || undefined, user: cred?.user, pass: cred?.pass, hevc: hevcOK, audio: sound, clip: true }));
   };
   ws.onmessage = e => {
     if (typeof e.data !== 'string') return onVideo(e.data);
@@ -199,6 +199,7 @@ function connect() {
     if (m.t === 'noaccount') help('PC chưa có tài khoản. Mở Remote Desk trên PC và bấm "Tạo tài khoản".<br><button onclick="location.reload()">Thử lại</button>');
     if (m.t === 'locked') help('Nhập sai quá nhiều lần nên PC tạm khoá. Thử lại sau vài phút.');
     if (m.t === 'hello') { if (m.token) store.set('token', m.token); cred = null; help(''); needKey = true; if (m.keymap) { keymap = m.keymap; renderKeys(); } }
+    if (m.t === 'clip') { clip = m.s; navigator.clipboard?.writeText(m.s).catch(() => {}); }  // vừa chép chữ trên PC kia
     if (m.t === 'pong') { rtt = performance.now() - m.c; enc = `${m.enc} ${m.size[0]}×${m.size[1]}`; q = m.q; disp = m.disp || disp; }
   };
   ws.onclose = e => {
@@ -404,12 +405,19 @@ if (matchMedia('(hover: hover) and (pointer: fine)').matches) {  // có chuột 
   const keyEv = d => e => {
     if (!locked() || $('#help').style.display === 'flex') return;
     const k = keyName(e.code);
-    if (!k) return;
+    if (!k || (d && k === 'V' && e.ctrlKey && !e.altKey)) return;  // Ctrl+V để trình duyệt báo sự kiện paste ở dưới
     e.preventDefault();
     if (k === 'R' && e.ctrlKey && e.altKey && e.shiftKey) { if (d && !e.repeat) setRot(rot + 1); return; }  // đang khoá chuột không bấm được nút Xoay
     if (d) held.add(k); else held.delete(k);
     send({ t: 'k', keys: k, d: d ? 1 : 0 });
   };
+  // Ctrl+V: đưa chữ đang chép ở máy này sang trước rồi mới gửi phím dán
+  addEventListener('paste', e => {
+    const s = e.clipboardData.getData('text/plain');
+    if (!locked()) return;
+    if (s && s !== clip) send({ t: 'clip', s: clip = s });
+    held.add('V'); send({ t: 'k', keys: 'V', d: 1 });
+  });
   addEventListener('keydown', keyEv(true));
   addEventListener('keyup', keyEv(false));
   document.addEventListener('pointerlockchange', () => {

@@ -4,7 +4,7 @@ App chạy với --test: chỉ nghe 127.0.0.1, không quảng bá, cửa sổ n�
 PostMessage thẳng vào cửa sổ đó, không đụng chuột phím thật.
 Chạy: bash build_host.sh && python tests/pc_view_test.py [--shots thư_mục]
 """
-import asyncio, ctypes, ctypes.wintypes as wt, pathlib, shutil, subprocess, sys, tempfile, time
+import asyncio, ctypes, ctypes.wintypes as wt, json, pathlib, shutil, subprocess, sys, tempfile, time
 
 import numpy as np
 from web_client_test import COLORS, CORNERS, ROOT, FakePC, corner_xy
@@ -233,6 +233,37 @@ async def main(shots=None):
             assert [k for k in m if k["t"] == "audio"] == [{"t": "audio", "on": int(want == "bật")}], m
             assert any(text(b) == "Tiếng: " + want for b in windows(app.p.pid, "Button", app.view()))
         print(f"tiếng: đúng từng mẫu trong {len(raw) / 48000:.1f} giây, bật/tắt đúng")
+
+        # chép dán chung: hai chiều, giữ dấu và xuống dòng, chữ vừa nhận không bị gửi vòng lại (chạy thử dùng clip.txt thay clipboard thật)
+        clip = tmp / "clip.txt"
+        assert a["clip"] is True
+        clip.write_bytes("Chép từ máy này\r\n\"dòng 2\"\t".encode())
+        u.PostMessageW(app.main, 0x31D, 0, 0)
+        assert [k for k in await drain() if k["t"] == "clip"] == [{"t": "clip", "s": "Chép từ máy này\r\n\"dòng 2\"\t"}]
+        await pc.socks[-1].send_str(json.dumps({"t": "clip", "s": "từ PC kia\nđẹp 😀"}))
+        await until(lambda: clip.read_bytes().decode() == "từ PC kia\r\nđẹp 😀", "chữ chép ở PC kia")
+        assert [k for k in await drain() if k["t"] == "clip"] == [], "không được gửi vòng lại"
+        print("chép dán chung: đúng cả hai chiều")
+
+        # file: thả vào hình thì gửi sang PC kia; PC kia gửi thì tự tải về
+        big = tmp / "ảnh đẹp 1+1.bin"
+        big.write_bytes(bytes(range(256)) * 12000)
+        names = f"{tmp / 'log.txt'}\0{big}\0{tmp}\0\0".encode("utf-16le")
+        k = ctypes.windll.kernel32
+        k.GlobalAlloc.restype = k.GlobalLock.restype = ctypes.c_void_p
+        k.GlobalLock.argtypes = k.GlobalUnlock.argtypes = (ctypes.c_void_p,)
+        drop = k.GlobalAlloc(0x2042, 20 + len(names))
+        ctypes.memmove(k.GlobalLock(drop), (20).to_bytes(4, "little") + bytes(12) + (1).to_bytes(4, "little") + names, 20 + len(names))
+        k.GlobalUnlock(drop)
+        u.PostMessageW(video, 0x233, drop, 0)
+        await until(lambda: big.name in pc.uploads, "file thả vào")
+        assert pc.uploads[big.name] == big.read_bytes() and "log.txt" in pc.uploads and len(pc.uploads) == 2
+        await pc.socks[-1].send_str(json.dumps({"t": "file", "id": "ma-file", "name": "../bao cao.txt", "size": 1800000}))
+        got = tmp / "File nhận được" / "bao cao.txt"
+        await until(got.exists, "file PC kia gửi")
+        assert got.read_bytes() == b"noi dung " * 200000 and not list(got.parent.glob("*.part"))
+        await until(lambda: any("Đã nhận bao cao.txt" in text(h) for h in windows(app.p.pid, "Static", app.view())), "báo đã nhận")
+        print("file: gửi và nhận đúng từng byte")
 
         # rớt mạng thì tự nối lại bằng khoá thiết bị; PC kia ngắt thì dừng và báo
         n = len(pc.auth)

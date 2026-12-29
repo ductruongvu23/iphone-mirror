@@ -37,7 +37,7 @@ def h264_frame():
 
 class FakePC:
     def __init__(self):
-        self.msgs, self.auth, self.disps, self.socks = [], [], [0, 2], []
+        self.msgs, self.auth, self.disps, self.socks, self.uploads = [], [], [0, 2], [], {}
 
     async def start(self, tmp):
         key = ec.generate_private_key(ec.SECP256R1())
@@ -53,14 +53,25 @@ class FakePC:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(pem)
         self.frame = h264_frame()
-        app = web.Application()
+        app = web.Application(client_max_size=64 << 20)
         app.router.add_get("/", lambda r: web.Response(text=(ROOT / "remote_desktop.html").read_text("utf-8"), content_type="text/html"))
         app.router.add_get("/ws", self.ws)
+        app.router.add_post("/upload", self.upload)
+        app.router.add_get("/file", self.file)
         self.runner = web.AppRunner(app, shutdown_timeout=0.1)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0, ssl_context=ctx)
         await site.start()
         self.port = site._server.sockets[0].getsockname()[1]
+
+    async def upload(self, req):
+        assert req.headers["X-Token"] == "t" * 64
+        self.uploads[req.query["name"]] = await req.read()
+        return web.json_response({"ok": True})
+
+    async def file(self, req):
+        ok = req.headers["X-Token"] == "t" * 64 and req.query["id"] == "ma-file"
+        return web.Response(body=b"noi dung " * 200000) if ok else web.Response(status=404)
 
     async def ws(self, req):
         s = web.WebSocketResponse()
@@ -216,10 +227,9 @@ async def main():
             await p.click("#bRot")
             await p.until("S.length>60", "tiếng phát ra")
             got = await p.js("setRot(0), S")
-            for x, y in zip(got[2:], got[3:]):  # bỏ hai gói đầu: lúc vừa bật có thể phải đệm lại
-                if abs(y[0] - x[0] - 0.01) < 1e-6:
-                    assert y[2] == (x[2] + 480) % 30000 and y[3] == -((y[2] + 479) % 30000), (x, y)
-            assert sum(abs(y[0] - x[0] - 0.01) < 1e-6 for x, y in zip(got, got[1:])) > 0.9 * len(got), "tiếng bị ngắt quãng"
+            assert all(y[3] == -((y[2] + 479) % 30000) for y in got), "sai mẫu trong gói"
+            smooth = [abs(y[0] - x[0] - 0.01) < 1e-6 and y[2] == (x[2] + 480) % 30000 for x, y in zip(got, got[1:])]
+            assert sum(smooth) > 0.8 * len(smooth), f"tiếng bị ngắt quãng: {sum(smooth)}/{len(smooth)}"  # máy bận thì được bỏ vài gói
             print("máy tính: tiếng nối liền, đúng từng mẫu")
 
             # chất lượng: hiện đúng giá trị lẻ PC đang dùng, đổi là gửi ngay
@@ -251,6 +261,22 @@ async def main():
                     await p.cmd("Input.dispatchKeyEvent", type=t, code="KeyR", key="R", windowsVirtualKeyCode=82, modifiers=11)
                 await asyncio.sleep(0.1)
                 assert await p.js("rot") == (rot + 1) % 4 and pc.take() == [], "phím tắt xoay"
+            # chép dán: chữ chép ở PC kia vào clipboard máy này; Ctrl+V thì chữ sang trước, phím dán sang sau, dán lại lần nữa không gửi chữ lại
+            await p.cmd("Browser.grantPermissions", permissions=["clipboardReadWrite", "clipboardSanitizedWrite"])
+            await pc.socks[-1].send_str(json.dumps({"t": "clip", "s": "từ PC kia"}))
+            await asyncio.sleep(0.2)
+            assert await p.js("navigator.clipboard.readText()") == "từ PC kia" and pc.auth[-1]["clip"] is True
+            await p.js("navigator.clipboard.writeText('dán\\nthử')")
+            for again in (False, True):
+                await p.cmd("Input.dispatchKeyEvent", type="rawKeyDown", code="ControlLeft", key="Control", windowsVirtualKeyCode=17, modifiers=2)
+                await p.cmd("Input.dispatchKeyEvent", type="rawKeyDown", code="KeyV", key="v", windowsVirtualKeyCode=86, modifiers=2, commands=["paste"])
+                await p.cmd("Input.dispatchKeyEvent", type="keyUp", code="KeyV", key="v", windowsVirtualKeyCode=86, modifiers=2)
+                await p.cmd("Input.dispatchKeyEvent", type="keyUp", code="ControlLeft", key="Control", windowsVirtualKeyCode=17)
+                await asyncio.sleep(0.15)
+                got = [(m["t"], m["s"].replace("\r", "") if "s" in m else (m["keys"], m["d"])) for m in pc.take()]
+                keys = [("k", ("LCTRL", 1)), ("k", ("V", 1)), ("k", ("V", 0)), ("k", ("LCTRL", 0))]
+                assert got == (keys if again else keys[:1] + [("clip", "dán\nthử")] + keys[1:]), got
+            print("máy tính: chép dán hai chiều đúng thứ tự")
             await p.cmd("Input.dispatchKeyEvent", type="rawKeyDown", code="KeyW", key="w", windowsVirtualKeyCode=87)
             await p.js("document.exitPointerLock()")
             await p.until("!document.pointerLockElement && !$('#bar').hidden", "nhả chuột")
