@@ -246,6 +246,13 @@ enum SelfTest {
         check(ms.map(\.name) == ["PC-A", "PC-B", "PC-C"] && ms[0].found == nil && ms[1].found == "PC-B" && ms[2].saved == nil
               && ms[2].id == "mdns:PC-C" && ms[0].id == "1.2.3.4:8443", "gộp PC đã lưu với PC trong mạng")
 
+        // Hình nền theo PC: màu theo tên cùng số với app PC và TV; mỗi địa chỉ một file, quên PC thì xoá file
+        check(Walls.hue("PC-THU") == 223 && Walls.hue("PC văn phòng") == 138 && Walls.hue("MAY-CHOI-GAME") == 248 && Walls.hue("") == 0, "màu theo tên")
+        let wf = Walls.file("1.2.3.4:8443")
+        Walls.save(Data([1, 2, 3]), "1.2.3.4:8443")
+        check((try? Data(contentsOf: wf)) == Data([1, 2, 3]) && wf != Walls.file("1.2.3.5:8443"), "giữ hình nền")
+        try? FileManager.default.removeItem(at: wf)
+
         // Đường hình UDP: AES-256-GCM và Reed-Solomon cùng vector với bản PC, gói bị sửa / sai hướng, chống phát lại,
         // dựng khung khi rớt gói, mất cả khung thì xin khung khoá và bỏ khung sau cho tới khung khoá
         let k32 = SymmetricKey(data: Data((0..<32).map { UInt8($0) }))
@@ -330,12 +337,39 @@ enum SelfTest {
     }
 }
 
+extension Walls {
+    /// Ảnh chụp trên CI (--demo-walls): hai PC mẫu của build.sh có hình nền, giữ trong file như khi PC gửi.
+    static func demo() {
+        let skies: [(UInt32, UInt32, UInt32)] = [(0x1B1440, 0xC2578F, 0x2B1B52), (0x5B86C4, 0xFFE0B5, 0x2C3D6B)]
+        for (a, c) in zip(["192.168.0.102:8443", "203.0.113.7:8443"], skies) {
+            let size = CGSize(width: 1280, height: 800)
+            let img = UIGraphicsImageRenderer(size: size).image { r in
+                let sky = [UIColor(hex: c.0).cgColor, UIColor(hex: c.1).cgColor] as CFArray
+                r.cgContext.drawLinearGradient(CGGradient(colorsSpace: nil, colors: sky, locations: nil)!, start: .zero, end: CGPoint(x: 0, y: 800), options: [])
+                for i in 0..<3 {
+                    let p = UIBezierPath()
+                    p.move(to: CGPoint(x: 0, y: 800))
+                    for x in stride(from: 0.0, through: 1280, by: 16) {
+                        let turn: Double = x / 1280 * Double(5 + 2 * i) + Double(2 * i)
+                        let y: Double = 430 + 60 * sin(turn)
+                        p.addLine(to: CGPoint(x: x, y: y + Double(120 * i)))
+                    }
+                    p.addLine(to: CGPoint(x: 1280, y: 800))
+                    UIColor(hex: c.2, alpha: 0.5 + 0.25 * CGFloat(i)).setFill()
+                    p.fill()
+                }
+            }
+            save(img.jpegData(compressionQuality: 0.9)!, a)
+        }
+    }
+}
+
 /// Ảnh chụp giao diện trên CI (build.sh --test): màn điều khiển xoay ngang, bảng mở sẵn, không cần PC.
 struct DemoStream: View {
     @StateObject private var session = Session(host: SavedHost(name: "MAY-CHOI-GAME", address: "192.168.0.102:8443"))
 
     var body: some View {
-        StreamView(session: session, demo: true) {}
+        StreamView(session: session, pic: UIImage(contentsOfFile: Walls.file("192.168.0.102:8443").path), demo: true) {}
             .onAppear {
                 if #available(iOS 16, *) {
                     (UIApplication.shared.connectedScenes.first as? UIWindowScene)?

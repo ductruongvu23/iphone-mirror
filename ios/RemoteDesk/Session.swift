@@ -686,14 +686,18 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
         send(text: lock.locked { authMsg }, on: webSocketTask)
     }
 
+    /// SHA-256 (hex) của chứng chỉ PC đưa ra.
+    static func certHash(_ trust: SecTrust) -> String? {
+        (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first
+            .map { SHA256.hash(data: SecCertificateCopyData($0) as Data).map { String(format: "%02x", $0) }.joined() }
+    }
+
     /// PC dùng chứng chỉ tự ký: tin theo kiểu "lần đầu" (như SSH), sau đó chỉ nhận đúng chứng chỉ đã nhớ.
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-              let trust = challenge.protectionSpace.serverTrust,
-              let leaf = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first
+              let trust = challenge.protectionSpace.serverTrust, let hash = Self.certHash(trust)
         else { return completionHandler(.performDefaultHandling, nil) }
-        let hash = SHA256.hash(data: SecCertificateCopyData(leaf) as Data).map { String(format: "%02x", $0) }.joined()
         let (ok, last): (Bool, Bool) = lock.locked {
             guard pinnedHash == nil || pinnedHash == hash || trustNext else { return (false, lastCandidate) }
             seenHash = hash

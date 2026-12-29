@@ -5,12 +5,11 @@ App chạy với --test: chỉ nghe 127.0.0.1, không quảng bá, không đụn
 thẳng vào cửa sổ đó, không đụng chuột phím thật.
 Chạy: bash build_host.sh && python tests/pc_view_test.py [--shots thư_mục]
 """
-import asyncio, contextlib, ctypes, ctypes.wintypes as wt, functools, hashlib, io, json, msvcrt, os, pathlib, shutil, struct, subprocess, sys, tempfile, time
+import asyncio, contextlib, ctypes, ctypes.wintypes as wt, hashlib, io, json, msvcrt, os, pathlib, shutil, struct, subprocess, sys, tempfile, time
 
 import aiohttp, numpy as np
 from PIL import Image
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from web_client_test import COLORS, CORNERS, ROOT, FakePC, corner_xy, h264_frame
+from web_client_test import COLORS, CORNERS, ROOT, FakePC, UdpPC, corner_xy, h264_frame
 
 u, g = ctypes.windll.user32, ctypes.windll.gdi32
 u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -90,74 +89,6 @@ async def until(f, what, secs=8):
             return r
         await asyncio.sleep(0.03)
     raise AssertionError("chờ mãi không thấy: " + what)
-
-
-EXP = [1]
-for _ in range(509):
-    EXP.append(EXP[-1] << 1 ^ (0x11D if EXP[-1] & 0x80 else 0))
-LOG = {x: i for i, x in enumerate(EXP[:255])}
-MUL = np.array([[EXP[LOG[a] + LOG[b]] if a and b else 0 for b in range(256)] for a in range(256)], np.uint8)
-
-
-@functools.cache
-def shards(frame):
-    """Khung -> các khối (mảnh dữ liệu + mảnh dư, số mảnh dư): 1200 byte một mảnh, tối đa 200 mảnh một khối, dư 20%."""
-    out, blocks = [], [frame[i : i + 240000] for i in range(0, len(frame), 240000)]
-    for b, data in enumerate(blocks):
-        k = -(-len(data) // 1200)
-        m = max(1, -(-k // 5))
-        d = np.frombuffer(data.ljust(k * 1200, b"\0"), np.uint8).reshape(k, 1200)
-        par = [np.bitwise_xor.reduce([MUL[EXP[255 - LOG[(k + i) ^ j]]][d[j]] for j in range(k)]) for i in range(m)]
-        out.append(([struct.pack(">I5Bx", len(frame), b, len(blocks), i, k, m) + s.tobytes() for i, s in enumerate([*d, *par])], m))
-    return out
-
-
-class UdpPC(asyncio.DatagramProtocol):
-    """Phía gửi của đường hình UDP, viết lại từ phần mô tả giao thức chứ không dùng chung mã với remote_host.cpp, để hai bên kiểm chéo.
-
-    Mạng giả rất xấu: mỗi khối mất đúng bằng số mảnh dư, gói tới lộn xộn, trùng lặp, chen gói bị sửa. Cửa sổ vẫn phải hiện đủ hình."""
-
-    def __init__(self):
-        self.key, self.sid, self.chal = os.urandom(32), 0x9ABCDEF0, int.from_bytes(os.urandom(8), "big")
-        self.gcm, self.rng = AESGCM(self.key), np.random.default_rng(1)
-        self.seq = self.up = self.no = self.skip = 0  # skip: số khung sắp tới mất trọn
-        self.peer, self.stats, self.on = None, [0] * 4, True  # stats: mảnh nhận, mảnh dựng lại, khung mất, khung vừa giao
-
-    def connection_made(self, tr):
-        self.tr = tr
-
-    def put(self, kind, body, to):
-        self.seq += 1
-        head = struct.pack(">BxIQ", kind, self.sid, self.seq)
-        p = head + self.gcm.encrypt(struct.pack(">IQ", 1, self.seq), body, head)
-        self.tr.sendto(p, to)
-        return p
-
-    def datagram_received(self, p, addr):
-        kind, sid, seq = struct.unpack(">BxIQ", p[:14])
-        chal, *stats = struct.unpack(">Q4I", self.gcm.decrypt(struct.pack(">IQ", 2, seq), p[14:], p[:14]))
-        assert sid == self.sid and seq > self.up and kind == (4 if chal else 1), (kind, sid, seq)
-        self.up = seq
-        if chal == self.chal:
-            self.peer, self.stats = addr, stats
-        else:
-            self.put(2, struct.pack(">Q", self.chal), addr)
-
-    def send(self, frame):
-        if not self.peer or not self.on:
-            return False
-        self.no += 1
-        if self.skip:
-            self.skip -= 1
-            return True
-        for block, m in shards(frame):
-            for i in self.rng.permutation(len(block))[m:]:
-                p = self.put(3, struct.pack(">I", self.no) + block[i], self.peer)
-                if i % 5 == 0:
-                    self.tr.sendto(p, self.peer)
-                if i % 7 == 0:
-                    self.tr.sendto(p[:-1] + bytes([p[-1] ^ 1]), self.peer)
-        return True
 
 
 class App:

@@ -474,6 +474,7 @@ struct StreamCanvas: UIViewRepresentable {
 
 struct StreamView: View {
     @ObservedObject var session: Session
+    var pic: UIImage?  // hình nền của PC, hiện lúc chưa có hình
     var demo = false  // ảnh chụp giao diện trên CI: không có PC, giả đang phát, mở sẵn bảng
     var close: () -> Void
     @State private var user = ""
@@ -546,7 +547,7 @@ struct StreamView: View {
                 }
                 .transition(.opacity)
             }
-            statusCard.frame(maxHeight: .infinity)
+            stage
         }
         .background(GeometryReader { g in
             Color.clear.onAppear { screen = g.size }.onChange(of: g.size) { screen = $0 }
@@ -566,7 +567,7 @@ struct StreamView: View {
             user = session.host.user ?? ""
             UIApplication.shared.isIdleTimerDisabled = true
             if demo {
-                session.state = .streaming
+                session.state = CommandLine.arguments.contains("--demo-lost") ? .failed("Không kết nối được tới PC.") : .streaming
                 session.link = LinkStats(fps: 60, ping: 12, mbps: 18.4, size: "1920×1080", enc: "NVIDIA HEVC", network: "Wi‑Fi")
                 let a = CommandLine.arguments  // --demo-rails: dải đen hai bên; --demo-edit: đang sửa một nút
                 panel = !a.contains("--demo-rails") && !a.contains("--demo-edit")
@@ -617,30 +618,37 @@ struct StreamView: View {
         .overlayTrack(17)
     }
 
-    @ViewBuilder private var statusCard: some View {
-        switch session.state {
-        case .connecting:
-            HStack(spacing: 12) {
-                ProgressView()
-                Text("Đang kết nối…").font(.text(17)).tracking(-0.37)
-            }
-            .foregroundStyle(Theme.ink)
-            .padding(.horizontal, 28)
-            .padding(.vertical, 20)
-            .glassCard()
-        case .failed(let msg), .ended(let msg):
-            VStack(spacing: 20) {
-                Text(msg).font(.text(17)).tracking(-0.37).foregroundStyle(Theme.ink).multilineTextAlignment(.center)
-                HStack(spacing: 12) {
-                    Button("Thử lại") { session.retry() }.primaryStyle()
-                    Button("Đóng", action: close).secondaryStyle()
+    /// Lúc chưa có hình: hình nền của PC phủ kín màn, tên và trạng thái đè lên, như màn đầu của app TV.
+    @ViewBuilder private var stage: some View {
+        if session.state != .streaming {
+            ZStack(alignment: .leading) {
+                Wallpaper(pic: pic, name: session.host.name).ignoresSafeArea()
+                LinearGradient(colors: [.black.opacity(0.8), .black.opacity(0.35)], startPoint: .leading, endPoint: .trailing).ignoresSafeArea()
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(session.host.name).font(.largeTitle.weight(.bold)).lineLimit(2).minimumScaleFactor(0.6)
+                    switch session.state {
+                    case .failed(let msg), .ended(let msg):
+                        Text(msg).fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 12) {
+                            Button("Thử lại") { session.retry() }.primaryStyle()
+                            Button("Đóng", action: close).secondaryStyle()
+                        }
+                        .padding(.top, 8)
+                    case .connecting:
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Đang kết nối…")
+                        }
+                        Button("Huỷ", action: close).secondaryStyle().padding(.top, 8)
+                    default:  // đang hỏi tài khoản hoặc chứng chỉ ở hộp phía trên
+                        EmptyView()
+                    }
                 }
+                .frame(maxWidth: 480, alignment: .leading)
+                .padding(.horizontal, 28)
             }
-            .padding(28)
-            .frame(maxWidth: 380)
-            .glassCard()
-        default:
-            EmptyView()
+            .foregroundStyle(.white)
+            .environment(\.colorScheme, .dark)
         }
     }
 }
