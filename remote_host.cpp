@@ -81,6 +81,7 @@ static bool quality_ok(int grp, int v) {
 }
 static int g_port = 8443;
 static std::atomic<bool> g_hevc{true}, g_remote{false};
+static bool g_arrow = false;                 // cửa sổ điều khiển PC khác: hiện cả con trỏ của máy này
 static std::atomic<bool> g_sound{true};  // điều khiển PC khác: phát tiếng của PC đó ra loa máy này
 static std::atomic<int> g_disp{0};  // màn hình phát: 0 chính, 1 màn hình thứ hai...  // mã hoá HEVC; cho vào từ Internet (mở cổng router)
 static std::wstring g_dir;  // thư mục chứa exe
@@ -2983,6 +2984,7 @@ struct Session {
 
     void video() {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);  // chỉ xem, không bấm gì: PC này không ngủ. Hết luồng là thôi
         while (!stop) restart = false, want_key = true, stream_once();
         CoUninitialize();
         shutdown(t.s, SD_BOTH);  // để vòng đọc thoát
@@ -3739,6 +3741,7 @@ static void load_settings() {
     g_remote = GetPrivateProfileIntW(L"net", L"remote", 0, ini.c_str()) != 0;
     g_sound = GetPrivateProfileIntW(L"view", L"sound", 1, ini.c_str()) != 0;
     g_clip = GetPrivateProfileIntW(L"view", L"clip", 1, ini.c_str()) != 0;
+    g_arrow = GetPrivateProfileIntW(L"view", L"arrow", 0, ini.c_str()) != 0;
     wchar_t b[300];
     GetPrivateProfileStringW(L"net", L"ddns", L"", b, 300, ini.c_str());
     g_ddns = ddns_norm(utf8(b));
@@ -3760,6 +3763,7 @@ static void save_settings() {
     WritePrivateProfileStringW(L"net", L"remote", g_remote ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"view", L"sound", g_sound ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"view", L"clip", g_clip ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"view", L"arrow", g_arrow ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"vnc", L"addr", wide(g_vnc_addr).c_str(), ini.c_str());
     string vp = dpapi(g_vnc_pass, true);
     WritePrivateProfileStringW(L"vnc", L"pass", wide(hexs((const uint8_t*)vp.data(), vp.size())).c_str(), ini.c_str());
@@ -4970,7 +4974,8 @@ struct View : std::enable_shared_from_this<View> {
     std::condition_variable qc;
     std::deque<Out> out;
     // của luồng giao diện
-    bool full = false, bar = true, game = false;
+    bool full = false, bar = true, game = false, menu = false;  // menu: đang mở menu, phím là của menu
+    ULONGLONG bar_until = 0;                                    // toàn màn hình: giữ thanh công cụ tới lúc này cho kịp đọc
     WINDOWPLACEMENT wp{};
     HHOOK hook = nullptr;
     std::vector<UINT> keys;       // phím đang giữ trên PC kia: thả hết khi cửa sổ mất focus
@@ -5318,6 +5323,14 @@ static void view_thread(std::shared_ptr<View> v) {
     CoUninitialize();
 }
 
+static void view_clip(View& v) {  // chuột game: nhốt con trỏ trong hình để không bấm nhầm ra ngoài
+    RECT r{};
+    if (v.game && v.live && GetFocus() == v.video) {
+        GetClientRect(v.video, &r);
+        MapWindowPoints(v.video, nullptr, (POINT*)&r, 2);
+        ClipCursor(&r);
+    } else ClipCursor(nullptr);
+}
 static void view_layout(View& v) {
     RECT r;
     GetClientRect(v.hwnd, &r);
@@ -5329,15 +5342,13 @@ static void view_layout(View& v) {
         if (c.h == v.info) MoveWindow(c.h, S(c.x), S(c.y), std::max<int>(0, r.right - S(c.x + 10)), S(c.h_), TRUE);
         ShowWindow(c.h, v.bar ? SW_SHOWNA : SW_HIDE);
     }
+    view_clip(v);
     InvalidateRect(v.hwnd, nullptr, FALSE);
 }
-static void view_clip(View& v) {  // chuột game: nhốt con trỏ trong hình để không bấm nhầm ra ngoài
-    RECT r{};
-    if (v.game && v.live && GetFocus() == v.video) {
-        GetClientRect(v.video, &r);
-        MapWindowPoints(v.video, nullptr, (POINT*)&r, 2);
-        ClipCursor(&r);
-    } else ClipCursor(nullptr);
+static void view_hint(View& v, const wchar_t* s) {  // cách thoát: hiện ngay trên thanh công cụ, toàn màn hình thì giữ thanh thêm 5 giây
+    v.bar_until = GetTickCount64() + (g_test ? 500 : 5000);
+    view_note(v, s);
+    set_text(v.info, s);
 }
 static void view_release(View& v) {  // mất focus: thả mọi phím và nút đang giữ, không để kẹt trên PC kia
     for (UINT k : v.keys) v.key(key_name(k), false);
@@ -5355,10 +5366,11 @@ static void view_game(View& v, bool on) {
     InvalidateRect(v.b_game, nullptr, FALSE);
     view_title(v);
     view_clip(v);
+    if (on) view_hint(v, L"Ctrl+Alt+Shift+M: thả chuột");
 }
 static void view_full(View& v, bool on) {
     DWORD st = GetWindowLongW(v.hwnd, GWL_STYLE);
-    v.full = on, v.bar = !on;
+    v.full = on, v.bar = true;
     if (on) {
         v.wp.length = sizeof v.wp;
         GetWindowPlacement(v.hwnd, &v.wp);
@@ -5375,7 +5387,7 @@ static void view_full(View& v, bool on) {
     }
     SetWindowTextW(v.b_full, on ? L"Thu nhỏ" : L"Toàn màn hình");
     view_layout(v);
-    view_clip(v);
+    if (on) view_hint(v, L"Ctrl+Alt+Shift+F: thoát toàn màn hình. Chạm chuột mép trên để hiện lại thanh này");
 }
 static void view_fit(View& v) {  // cửa sổ thường: ôm vừa hình (lúc có hình đầu tiên, lúc xoay), không lòi khỏi màn hình
     if (v.full || IsZoomed(v.hwnd) || !v.play.crop.right) return;
@@ -5417,7 +5429,7 @@ static bool view_key(View& v, UINT vk, bool down) {
 // máy này, nên chữ có dấu do bộ gõ trên PC kia lo. Móc thấy phím của cả máy: cửa sổ không ở trước mặt thì tuyệt đối không đụng tới.
 static LRESULT CALLBACK view_hook(int code, WPARAM wp, LPARAM lp) {
     auto k = (KBDLLHOOKSTRUCT*)lp;
-    if (code == HC_ACTION && g_view && g_view->live && GetForegroundWindow() == g_view->hwnd && view_key(*g_view, k->vkCode, wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN)) return 1;
+    if (code == HC_ACTION && g_view && g_view->live && !g_view->menu && GetForegroundWindow() == g_view->hwnd && view_key(*g_view, k->vkCode, wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN)) return 1;
     return CallNextHookEx(nullptr, code, wp, lp);
 }
 static std::vector<std::wstring> dropped(HDROP d) {  // file kéo thả vào cửa sổ
@@ -5460,12 +5472,12 @@ static LRESULT CALLBACK video_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT: ValidateRect(h, nullptr), v->play.redraw(); return 0;
     case WM_SIZE: v->play.redraw(), view_clip(*v); return 0;
     case WM_SETCURSOR:  // con trỏ của PC kia đã có trong hình
-        if (!v->live || LOWORD(lp) != HTCLIENT) break;
+        if (!v->live || LOWORD(lp) != HTCLIENT || (g_arrow && !v->game)) break;
         SetCursor(nullptr);
         return TRUE;
     case WM_MOUSEMOVE: {
         int y = (short)HIWORD(lp);
-        if (v->full && !v->game && v->buttons.empty() && v->bar != (v->bar ? y < S(24) : y <= 0))  // chạm mép trên: hiện thanh
+        if (v->full && !v->game && v->buttons.empty() && v->bar != (v->bar ? y < S(24) || GetTickCount64() < v->bar_until : y <= 0))  // chạm mép trên: hiện thanh
             v->bar = !v->bar, view_layout(*v);
         if (!v->game) point((short)LOWORD(lp), y);
         return 0;
@@ -5550,13 +5562,17 @@ static void view_menu(View& v) {
         for (int i = 0; i < std::min(disp[1], 8); i++) d.push_back({i ? L"Thứ " + std::to_wstring(i + 1) : L"Chính", i});
         group(L"Màn hình", "disp", disp[0], d);
     }
-    constexpr UINT CLIP = 900;
+    constexpr UINT CLIP = 900, ARROW = 901;
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (g_clip ? MF_CHECKED : 0), CLIP, L"Chép dán chung giữa hai máy");
+    AppendMenuW(menu, MF_STRING | (g_arrow ? MF_CHECKED : 0), ARROW, L"Hiện thêm con trỏ của máy này (mạng trễ dễ nhắm hơn)");
     RECT r;
     GetWindowRect(GetDlgItem(v.hwnd, ID_VQUAL), &r);
+    view_release(v), v.menu = true;
     UINT c = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, r.left, r.bottom + 4, 0, v.hwnd, nullptr);
     DestroyMenu(menu);
+    v.menu = false;
+    if (c == ARROW) g_arrow = !g_arrow, save_settings();
     if (c == CLIP) {
         g_clip = !g_clip;
         v.say(string(R"({"t":"clip","on":)") + (g_clip ? "1}" : "0}"));
@@ -5624,6 +5640,14 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         bool room = r.right >= S(240);
         set_text(v->info, room ? s : L"");
         view_title(*v, room ? L"" : s);
+        if (v->full && v->bar && GetTickCount64() > v->bar_until) {  // toàn màn hình: chuột không ở trên thanh thì ẩn thanh
+            POINT p;
+            GetCursorPos(&p);
+            ScreenToClient(h, &p);
+            GetClientRect(h, &r);
+            r.bottom = S(VIEW_BAR);
+            if (v->game || !PtInRect(&r, p)) v->bar = false, view_layout(*v);
+        }
         return 0;
     }
     case WM_COMMAND:

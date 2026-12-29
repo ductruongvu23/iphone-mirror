@@ -4,7 +4,7 @@ App chạy với --test: chỉ nghe 127.0.0.1, không quảng bá, cửa sổ n�
 PostMessage thẳng vào cửa sổ đó, không đụng chuột phím thật.
 Chạy: bash build_host.sh && python tests/pc_view_test.py [--shots thư_mục]
 """
-import asyncio, ctypes, ctypes.wintypes as wt, functools, json, os, pathlib, shutil, struct, subprocess, sys, tempfile, time
+import asyncio, contextlib, ctypes, ctypes.wintypes as wt, functools, json, os, pathlib, shutil, struct, subprocess, sys, tempfile, time
 
 import numpy as np
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -179,6 +179,9 @@ class App:
         self.cmd(d, ID_SAVE)
         await until(lambda: self.dialog() != d, "hộp đăng nhập đóng")
 
+    def info(self):  # thông số và tình hình gửi file: trên thanh công cụ, cửa sổ hẹp thì ở tiêu đề
+        return " ".join(text(h) for h in [self.view(), *windows(self.p.pid, "Static", self.view())])
+
     def mouse(self, msg, x, y, wp=0):
         u.PostMessageW(self.video(), msg, wp, int(y) << 16 | int(x) & 0xFFFF)
 
@@ -187,37 +190,54 @@ class App:
         u.PostMessageW(self.video(), 0x100 if down else 0x101, vk, 1 | scan << 16 | (1 << 24 if ext else 0) | (0 if down else 3 << 30))
 
 
-async def main(shots=None):
+@contextlib.asynccontextmanager
+async def running(port):
+    """App chạy thử và PC giả. App không được giành focus của người đang dùng máy, dù chỉ một lúc."""
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="rdview"))
     pc = FakePC()
     await pc.start(tmp)
-    app = App(tmp, 18461)
-    stolen = []  # app chạy thử không được giành focus của người đang dùng máy, dù chỉ một lúc
+    app = App(tmp, port)
+    stolen = []
 
     async def guard():
         while True:
             pid, h = wt.DWORD(), u.GetForegroundWindow()
             u.GetWindowThreadProcessId(h, ctypes.byref(pid))
             if pid.value == app.p.pid:
-                stolen.append((round(time.time() - t0, 2), text(h)))
+                stolen.append(text(h))
             await asyncio.sleep(0.01)
 
-    t0, watch = time.time(), asyncio.create_task(guard())
+    watch = asyncio.create_task(guard())
+    try:
+        yield tmp, pc, await app.start()
+        assert not stolen, f"chạy thử không được giành focus: {stolen[:3]}"
+        u.PostMessageW(app.main, WM_CLOSE, 0, 0)
+        assert app.p.wait(5) == 0
+    except BaseException:
+        app.log.flush()
+        print((tmp / "log.txt").read_text("utf-8", "replace")[-1500:])
+        raise
+    finally:
+        watch.cancel()
+        app.p.kill()
+        await pc.runner.cleanup()
+        app.log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
 
+
+async def drain(pc):
+    await asyncio.sleep(0.15)
+    return pc.take()
+
+
+async def look(shots=None):
+    """Đăng nhập, xoay, chuột phím, toàn màn hình, tiếng."""
     def save(name, h):
         if shots:
             from PIL import Image
             Image.fromarray(shot(h, True).astype(np.uint8)).save(pathlib.Path(shots) / (name + ".png"))
 
-    def info():  # thông số và tình hình gửi file: trên thanh công cụ, cửa sổ hẹp thì ở tiêu đề
-        return " ".join(text(h) for h in [app.view(), *windows(app.p.pid, "Static", app.view())])
-
-    async def drain():
-        await asyncio.sleep(0.15)
-        return pc.take()
-
-    try:
-        await app.start()
+    async with running(18461) as (tmp, pc, app):
         addr = f"127.0.0.1:{pc.port}"
         app.cmd(app.main, ID_NAV + 1)
         await asyncio.sleep(0.6)
@@ -249,42 +269,50 @@ async def main(shots=None):
                 cx, cy = corner_xy(w, h, rot, c)
                 assert abs(img[int(cy), int(cx)] - COLORS[c]).max() < 60, f"xoay {rot * 90} độ: góc {c} ra màu {img[int(cy), int(cx)]} ({w}x{h})"
                 app.mouse(0x200, cx, cy)
-                m = await drain()
+                m = await drain(pc)
                 assert len(m) == 1 and m[0]["t"] == "m" and abs(m[0]["x"] - x) < 0.07 and abs(m[0]["y"] - y) < 0.07, (rot, c, m)
             assert (w > h) == (rot % 2 == 0) or w == size(app.view())[0], "cửa sổ phải đổi dáng theo chiều xoay"
-            await until(lambda: "khung/s" in info(), "thông số")
+            await until(lambda: "khung/s" in app.info(), "thông số")
             save(f"view_{rot * 90}", app.view())
             app.cmd(app.view(), ID_VROT)
         print("xoay: hình và chuột đúng cả 4 chiều")
 
         # nút chuột, cuộn, phím; phím tắt không lọt sang PC kia; mất focus thì thả phím đang giữ
-        await drain()
+        await drain(pc)
         w, h = size(video)
         for msg, wp in ((0x201, 1), (0x202, 0), (0x204, 2), (0x205, 0), (0x20B, 1 << 16), (0x20C, 1 << 16)):
             app.mouse(msg, w // 2, h // 2, wp)
         u.PostMessageW(video, 0x20A, 120 << 16, 0)
         app.key(0x57, True), app.key(0x57, True), app.key(0x57, False), app.key(0x11, True, ext=True), app.key(0x11, False, ext=True), app.key(0x90, True)
         app.key(0x90, False)
-        k = [(m.get("keys") or m["dy"], m.get("d")) for m in await drain() if m["t"] != "m"]
+        k = [(m.get("keys") or m["dy"], m.get("d")) for m in await drain(pc) if m["t"] != "m"]
         assert k == [("LMB", 1), ("LMB", 0), ("RMB", 1), ("RMB", 0), ("X1MB", 1), ("X1MB", 0), (120, None),
                      ("W", 1), ("W", 1), ("W", 0), ("RCTRL", 1), ("RCTRL", 0), ("VK144", 1), ("VK144", 0)], k
         for vk in (0x11, 0x12, 0x10, 0x52):
             app.key(vk, True)
         app.key(0x52, False)
-        assert [m["keys"] for m in await drain() if m["t"] == "k"] == ["LCTRL", "LALT", "LSHIFT"], "phím R của phím tắt không được gửi"
+        assert [m["keys"] for m in await drain(pc) if m["t"] == "k"] == ["LCTRL", "LALT", "LSHIFT"], "phím R của phím tắt không được gửi"
         u.PostMessageW(video, WM_KILLFOCUS, 0, 0)
-        assert [(m["keys"], m["d"]) for m in await drain() if m["t"] == "k"] == [("LCTRL", 0), ("LALT", 0), ("LSHIFT", 0)]
+        assert [(m["keys"], m["d"]) for m in await drain(pc) if m["t"] == "k"] == [("LCTRL", 0), ("LALT", 0), ("LSHIFT", 0)]
         img, (w, h) = shot(video), size(video)
         x, y = corner_xy(w, h, 1, "R")
         assert abs(img[int(y), int(x)] - COLORS["R"]).max() < 60, "Ctrl+Alt+Shift+R phải xoay 90 độ"
         print("chuột, phím, phím tắt: đúng")
 
-        # toàn màn hình: thanh công cụ ẩn, chạm mép trên thì hiện, rời ra thì ẩn
+        # toàn màn hình: thanh công cụ hiện vài giây kèm cách thoát rồi tự ẩn; chạm mép trên thì hiện, rời ra thì ẩn
         app.cmd(app.view(), ID_VFULL)
         await asyncio.sleep(0.3)
         assert size(video) == size(app.view()), "hình phải phủ cả màn"
         bar = lambda: any(u.IsWindowVisible(b) for b in windows(app.p.pid, "Button", app.view()))
-        assert not bar()
+        assert bar() and "Ctrl+Alt+Shift+F" in app.info(), app.info()
+        await until(lambda: not bar(), "thanh công cụ tự ẩn")
+        app.cmd(app.view(), ID_VGAME)  # chuột game: không gửi vị trí con trỏ, thanh công cụ không hiện khi chạm mép trên
+        await until(lambda: "Ctrl+Alt+Shift+M" in app.info(), "cách thả chuột")
+        await drain(pc)
+        app.mouse(0x200, 300, 0)
+        assert await drain(pc) == [] and not bar()
+        app.cmd(app.view(), ID_VGAME)
+        await until(lambda: "Ctrl+Alt+Shift+M" not in text(app.view()), "chuột thường")
         app.mouse(0x200, 300, 0)
         await until(bar, "thanh công cụ khi chạm mép trên")
         app.mouse(0x200, 300, 200)
@@ -299,23 +327,37 @@ async def main(shots=None):
         raw = raw[: len(raw) // 960 * 960].reshape(-1, 2)
         n = np.arange(len(raw)) % 30000
         assert a["audio"] is True and len(raw) > 48000 and (raw[:, 0] == n).all() and (raw[:, 1] == -n).all(), "tiếng bị mất hoặc sai mẫu"
-        await drain()
+        await drain(pc)
         for want in ("tắt", "bật"):
             app.cmd(app.view(), ID_VSOUND)
-            m = await drain()
+            m = await drain(pc)
             assert [k for k in m if k["t"] == "audio"] == [{"t": "audio", "on": int(want == "bật")}], m
             assert any(text(b) == "Tiếng: " + want for b in windows(app.p.pid, "Button", app.view()))
         print(f"tiếng: đúng từng mẫu trong {len(raw) / 48000:.1f} giây, bật/tắt đúng")
 
+
+async def link(shots=None):
+    """Chép dán, file, tay cầm, đường UDP, rớt mạng rồi nối lại. Cửa sổ xoay 90 độ suốt."""
+    def save(name, h):
+        if shots:
+            from PIL import Image
+            Image.fromarray(shot(h, True).astype(np.uint8)).save(pathlib.Path(shots) / (name + ".png"))
+
+    async with running(18462) as (tmp, pc, app):
+        app.cmd(app.main, ID_NAV + 1)
+        app.cmd(app.main, ID_PCADD)
+        await app.login(f"127.0.0.1:{pc.port}", "demo", "matkhau12")
+        video, a = await until(app.video, "hình của PC kia"), pc.auth[-1]
+        app.cmd(app.view(), ID_VROT)
         # chép dán chung: hai chiều, giữ dấu và xuống dòng, chữ vừa nhận không bị gửi vòng lại (chạy thử dùng clip.txt thay clipboard thật)
         clip = tmp / "clip.txt"
         assert a["clip"] is True
         clip.write_bytes("Chép từ máy này\r\n\"dòng 2\"\t".encode())
         u.PostMessageW(app.main, 0x31D, 0, 0)
-        assert [k for k in await drain() if k["t"] == "clip"] == [{"t": "clip", "s": "Chép từ máy này\r\n\"dòng 2\"\t"}]
+        assert [k for k in await drain(pc) if k["t"] == "clip"] == [{"t": "clip", "s": "Chép từ máy này\r\n\"dòng 2\"\t"}]
         await pc.socks[-1].send_str(json.dumps({"t": "clip", "s": "từ PC kia\nđẹp 😀"}))
         await until(lambda: clip.read_bytes().decode() == "từ PC kia\r\nđẹp 😀", "chữ chép ở PC kia")
-        assert [k for k in await drain() if k["t"] == "clip"] == [], "không được gửi vòng lại"
+        assert [k for k in await drain(pc) if k["t"] == "clip"] == [], "không được gửi vòng lại"
         print("chép dán chung: đúng cả hai chiều")
 
         # file: thả vào hình thì gửi sang PC kia; PC kia gửi thì tự tải về
@@ -335,7 +377,7 @@ async def main(shots=None):
         got = tmp / "File nhận được" / "bao cao.txt"
         await until(got.exists, "file PC kia gửi")
         assert got.read_bytes() == b"noi dung " * 200000 and not list(got.parent.glob("*.part"))
-        await until(lambda: "Đã nhận bao cao.txt" in info(), "báo đã nhận")
+        await until(lambda: "Đã nhận bao cao.txt" in app.info(), "báo đã nhận")
         print("file: gửi và nhận đúng từng byte")
 
         # tay cầm cắm vào máy này (chạy thử đọc từ pad.bin): đúng từng nút và cần; rút ra thì nhả hết
@@ -373,7 +415,7 @@ async def main(shots=None):
         assert corner() == "Y", "khung TCP tới trễ không được đè lên hình UDP"
         pc.hold, pc.frame = False, red + b"\0\0\0\1\x0c" + b"\xff" * 300000 + b"\x80"  # khung lớn 2 khối (đệm bằng NAL rỗng)
         await until(lambda: corner() == "R", "khung khoá lớn qua UDP")
-        await until(lambda: udp.stats[3] > 10 and "UDP" in info(), "báo cáo và nhãn UDP")
+        await until(lambda: udp.stats[3] > 10 and "UDP" in app.info(), "báo cáo và nhãn UDP")
         assert udp.stats[1] > 40 and udp.stats[2] == 0, f"mất gói trong mức dư thì không được mất khung: {udp.stats}"
         pc.take()
         udp.skip = 1
@@ -381,7 +423,7 @@ async def main(shots=None):
         await until(lambda: udp.stats[2] == 1, "báo mất đúng một khung")
         udp.on, pc.frame = False, yellow
         await until(lambda: corner() == "Y", "quay về TCP")
-        await until(lambda: "UDP" not in info(), "nhãn khi về TCP")
+        await until(lambda: "UDP" not in app.info(), "nhãn khi về TCP")
         pc.frame, pc.udp = red, None
         await until(lambda: corner() == "R", "hình qua TCP")
         print(f"đường UDP: {udp.stats[0]} mảnh, dựng lại {udp.stats[1]} mảnh bị mất, về TCP đúng")
@@ -403,19 +445,10 @@ async def main(shots=None):
         x, y = corner_xy(w, h, 1, "R")
         assert not app.dialog() and abs(img[int(y), int(x)] - COLORS["R"]).max() < 60, "phải nhớ góc xoay"
         print("tự nối lại, nhớ máy, nhớ góc xoay, không lưu mật khẩu: đúng")
-        assert not stolen, f"chạy thử không được giành focus: {stolen[:3]}"
-        u.PostMessageW(app.main, WM_CLOSE, 0, 0)
-        assert app.p.wait(5) == 0
-    except BaseException:
-        app.log.flush()
-        print((tmp / "log.txt").read_text("utf-8", "replace")[-1500:])
-        raise
-    finally:
-        watch.cancel()
-        app.p.kill()
-        await pc.runner.cleanup()
-        app.log.close()
-        shutil.rmtree(tmp, ignore_errors=True)
+
+
+async def main(shots=None):
+    await asyncio.gather(look(shots), link(shots))
     print("pc_view_test OK")
 
 
