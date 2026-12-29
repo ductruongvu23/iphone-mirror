@@ -2984,7 +2984,7 @@ struct Session {
         int fps = g_fps, mbps = g_mbps, width = g_width, want = disp >= 0 ? disp.load() : g_disp.load();
         if (!see(cap, want)) return;
         if (want > 0 && !cap.desk.left && !cap.desk.top)
-            logf("Không có màn hình %d nên phát màn hình chính. Muốn TV là màn hình phụ thì cài driver màn hình ảo (xem trang Chất lượng hình)", want + 1);
+            logf("Không có màn hình %d nên phát màn hình chính. Muốn TV là màn hình phụ thì cài driver màn hình ảo (xem trang Hình ảnh)", want + 1);
         else if (want > 0) SetCursorPos((cap.desk.left + cap.desk.right) / 2, (cap.desk.top + cap.desk.bottom) / 2);  // chuột sang màn hình đó
 
         if (!match && !moded.empty()) { restore_mode(); Sleep(300); if (!see(cap, want)) return; }
