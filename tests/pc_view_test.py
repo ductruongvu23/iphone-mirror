@@ -259,7 +259,9 @@ async def running(port):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-async def drain(pc):
+async def drain(pc, n=0):
+    """Các tin PC kia nhận được từ lần lấy trước: chờ đủ n tin (máy có thể đang bận), rồi thêm 0,15 giây để bắt cả tin thừa."""
+    await until(lambda: len(pc.msgs) >= n, f"{n} tin từ cửa sổ điều khiển")
     await asyncio.sleep(0.15)
     return pc.take()
 
@@ -284,7 +286,7 @@ async def look(shots=None):
         await until(lambda: any("Nhập địa chỉ" in text(h) for h in windows(app.p.pid, "Static", d)), "báo thiếu địa chỉ")
         await app.login(addr, "demo", "sai")
         d = await until(app.dialog, "hộp đăng nhập mở lại khi sai mật khẩu")
-        assert any("Sai tên hoặc mật khẩu" in text(h) for h in windows(app.p.pid, "Static", d))
+        await until(lambda: any("Sai tên hoặc mật khẩu" in text(h) for h in windows(app.p.pid, "Static", d)), "báo sai mật khẩu")
         assert app.view() is None and pc.auth[-1]["pass"] == "sai" and pc.auth[-1]["token"] == ""
         await app.login(addr, "demo", "matkhau12")
         video = await until(app.video, "hình của PC kia")
@@ -296,14 +298,18 @@ async def look(shots=None):
         # xoay bằng nút: 4 góc đúng màu; chuột tới góc nào thì PC kia nhận đúng góc đó
         for rot in (0, 1, 2, 3):
             await asyncio.sleep(0.25)
+
+            def right():
+                img = shot(video)
+                at = {c: corner_xy(img.shape[1], img.shape[0], rot, c) for c in COLORS}
+                return all(abs(img[int(y), int(x)] - COLORS[c]).max() < 60 for c, (x, y) in at.items())
+
+            await until(right, f"4 góc đúng màu khi xoay {rot * 90} độ")
             w, h = size(video)
-            img = shot(video)
             pc.take()
             for c, (x, y) in {"R": (0, 0), "G": (1, 0), "B": (0, 1), "Y": (1, 1)}.items():
-                cx, cy = corner_xy(w, h, rot, c)
-                assert abs(img[int(cy), int(cx)] - COLORS[c]).max() < 60, f"xoay {rot * 90} độ: góc {c} ra màu {img[int(cy), int(cx)]} ({w}x{h})"
-                app.mouse(0x200, cx, cy)
-                m = await drain(pc)
+                app.mouse(0x200, *corner_xy(w, h, rot, c))
+                m = await drain(pc, 1)
                 assert len(m) == 1 and m[0]["t"] == "m" and abs(m[0]["x"] - x) < 0.07 and abs(m[0]["y"] - y) < 0.07, (rot, c, m)
             assert (w > h) == (rot % 2 == 0) or w == size(app.view())[0], "cửa sổ phải đổi dáng theo chiều xoay"
             await until(lambda: "khung/s" in app.info(), "thông số")
@@ -319,15 +325,15 @@ async def look(shots=None):
         u.PostMessageW(video, 0x20A, 120 << 16, 0)
         app.key(0x57, True), app.key(0x57, True), app.key(0x57, False), app.key(0x11, True, ext=True), app.key(0x11, False, ext=True), app.key(0x90, True)
         app.key(0x90, False)
-        k = [(m.get("keys") or m["dy"], m.get("d")) for m in await drain(pc) if m["t"] != "m"]
+        k = [(m.get("keys") or m["dy"], m.get("d")) for m in await drain(pc, 14) if m["t"] != "m"]
         assert k == [("LMB", 1), ("LMB", 0), ("RMB", 1), ("RMB", 0), ("X1MB", 1), ("X1MB", 0), (120, None),
                      ("W", 1), ("W", 1), ("W", 0), ("RCTRL", 1), ("RCTRL", 0), ("VK144", 1), ("VK144", 0)], k
         for vk in (0x11, 0x12, 0x10, 0x52):
             app.key(vk, True)
         app.key(0x52, False)
-        assert [m["keys"] for m in await drain(pc) if m["t"] == "k"] == ["LCTRL", "LALT", "LSHIFT"], "phím R của phím tắt không được gửi"
+        assert [m["keys"] for m in await drain(pc, 3) if m["t"] == "k"] == ["LCTRL", "LALT", "LSHIFT"], "phím R của phím tắt không được gửi"
         u.PostMessageW(video, WM_KILLFOCUS, 0, 0)
-        assert [(m["keys"], m["d"]) for m in await drain(pc) if m["t"] == "k"] == [("LCTRL", 0), ("LALT", 0), ("LSHIFT", 0)]
+        assert [(m["keys"], m["d"]) for m in await drain(pc, 3) if m["t"] == "k"] == [("LCTRL", 0), ("LALT", 0), ("LSHIFT", 0)], "mất focus phải nhả phím"
         img, (w, h) = shot(video), size(video)
         x, y = corner_xy(w, h, 1, "R")
         assert abs(img[int(y), int(x)] - COLORS["R"]).max() < 60, "Ctrl+Alt+Shift+R phải xoay 90 độ"
@@ -335,8 +341,7 @@ async def look(shots=None):
 
         # toàn màn hình: thanh công cụ hiện vài giây kèm cách thoát rồi tự ẩn; chạm mép trên thì hiện, rời ra thì ẩn
         app.cmd(app.view(), ID_VFULL)
-        await asyncio.sleep(0.3)
-        assert size(video) == size(app.view()), "hình phải phủ cả màn"
+        await until(lambda: size(video) == size(app.view()), "hình phủ cả màn")
         bar = lambda: any(u.IsWindowVisible(b) for b in windows(app.p.pid, "Button", app.view()))
         assert bar() and "Ctrl+Alt+Shift+F" in app.info(), app.info()
         await until(lambda: not bar(), "thanh công cụ tự ẩn")
@@ -344,7 +349,7 @@ async def look(shots=None):
         await until(lambda: "Ctrl+Alt+Shift+M" in app.info(), "cách thả chuột")
         await drain(pc)
         app.mouse(0x200, 300, 0)
-        assert await drain(pc) == [] and not bar()
+        assert (k := await drain(pc)) == [] and not bar(), ("chuột game", k)
         app.cmd(app.view(), ID_VGAME)
         await until(lambda: "Ctrl+Alt+Shift+M" not in text(app.view()), "chuột thường")
         app.mouse(0x200, 300, 0)
@@ -352,8 +357,7 @@ async def look(shots=None):
         app.mouse(0x200, 300, 200)
         await until(lambda: not bar(), "thanh công cụ ẩn lại")
         app.cmd(app.view(), ID_VFULL)
-        await asyncio.sleep(0.3)
-        assert bar() and size(video)[1] < size(app.view())[1]
+        await until(lambda: bar() and size(video)[1] < size(app.view())[1], "cửa sổ trở lại như cũ")
         print("toàn màn hình: đúng")
 
         # tiếng: tới đủ, đúng từng mẫu, đúng thứ tự; tắt thì báo PC kia thôi gửi
@@ -364,7 +368,7 @@ async def look(shots=None):
         await drain(pc)
         for want in ("tắt", "bật"):
             app.cmd(app.view(), ID_VSOUND)
-            m = await drain(pc)
+            m = await drain(pc, 1)
             assert [k for k in m if k["t"] == "audio"] == [{"t": "audio", "on": int(want == "bật")}], m
             assert any(text(b) == "Tiếng: " + want for b in windows(app.p.pid, "Button", app.view()))
         print(f"tiếng: đúng từng mẫu trong {len(raw) / 48000:.1f} giây, bật/tắt đúng")
@@ -377,17 +381,19 @@ async def look(shots=None):
         m = await app.menu(seen=lambda h: save("view_menu", h))
         sub = {t: s for t, _, s in m if s}
         assert [on(sub[t]) for t in ("Độ phân giải", "Khung hình", "Bitrate", "Màn hình")] == [[], ["60 khung/s"], ["20 Mbps"], ["Chính"]], m
-        assert on(m) == [clip] and [(k["keys"], k["d"]) for k in await drain(pc)] == [("W", 1), ("W", 0)]
+        assert on(m) == [clip] and [(k["keys"], k["d"]) for k in await drain(pc, 2)] == [("W", 1), ("W", 0)], m
         for path, want in ((("Độ phân giải", "1440p"), {"w": 2560}), (("Độ phân giải", "Gốc"), {"w": 0}), (("Khung hình", "120 khung/s"), {"fps": 120}),
                            (("Bitrate", "5 Mbps"), {"mbps": 5}), (("Màn hình", "Thứ 2"), {"disp": 1})):
             await app.menu(*path)
-            assert (k := await drain(pc)) == [{"t": "quality", **want}], (path, k)
+            assert (k := await drain(pc, 1)) == [{"t": "quality", **want}], (path, k)
         hides = lambda: u.SendMessageW(video, 0x20, video, 0x2000001)  # WM_SETCURSOR trong hình: 1 = giấu con trỏ của máy này
         await app.menu(clip)
         await app.menu(arrow)
-        assert await drain(pc) == [{"t": "clip", "on": 0}] and not hides()
-        assert on(await app.menu(clip)) == [arrow] and on(await app.menu(arrow)) == [clip, arrow]
-        assert await drain(pc) == [{"t": "clip", "on": 1}] and hides() and on(await app.menu()) == [clip]
+        assert (k := await drain(pc, 1)) == [{"t": "clip", "on": 0}] and not hides(), k
+        assert (k := on(await app.menu(clip))) == [arrow], k
+        assert (k := on(await app.menu(arrow))) == [clip, arrow], k
+        assert (k := await drain(pc, 1)) == [{"t": "clip", "on": 1}] and hides(), k
+        assert (k := on(await app.menu())) == [clip], k
         print("menu Chất lượng: đúng")
 
 
@@ -409,7 +415,7 @@ async def link(shots=None):
         assert a["clip"] is True
         clip.write_bytes("Chép từ máy này\r\n\"dòng 2\"\t".encode())
         u.PostMessageW(app.main, 0x31D, 0, 0)
-        assert [k for k in await drain(pc) if k["t"] == "clip"] == [{"t": "clip", "s": "Chép từ máy này\r\n\"dòng 2\"\t"}]
+        assert (m := [k for k in await drain(pc, 1) if k["t"] == "clip"]) == [{"t": "clip", "s": "Chép từ máy này\r\n\"dòng 2\"\t"}], m
         await pc.socks[-1].send_str(json.dumps({"t": "clip", "s": "từ PC kia\nđẹp 😀"}))
         await until(lambda: clip.read_bytes().decode() == "từ PC kia\r\nđẹp 😀", "chữ chép ở PC kia")
         assert [k for k in await drain(pc) if k["t"] == "clip"] == [], "không được gửi vòng lại"
@@ -495,10 +501,8 @@ async def link(shots=None):
         save("pc_saved", app.main)
         app.cmd(app.main, ID_PCGO)  # lần sau: bấm Kết nối là vào thẳng, vẫn xoay như cũ
         video = await until(app.video, "vào thẳng bằng khoá đã lưu")
-        await asyncio.sleep(0.3)
-        img, (w, h) = shot(video), size(video)
-        x, y = corner_xy(w, h, 1, "R")
-        assert not app.dialog() and abs(img[int(y), int(x)] - COLORS["R"]).max() < 60, "phải nhớ góc xoay"
+        await until(lambda: corner() == "R", "nhớ góc xoay")
+        assert not app.dialog(), "không được hỏi lại mật khẩu"
         print("tự nối lại, nhớ máy, nhớ góc xoay, không lưu mật khẩu: đúng")
 
 

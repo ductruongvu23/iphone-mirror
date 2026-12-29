@@ -3,7 +3,7 @@
 Không gửi chuột phím vào máy đang chạy: PC giả chỉ ghi lại tin nhắn trang gửi đi.
 Chạy: python tests/web_client_test.py      Cần: aiohttp, cryptography, av, numpy, pillow
 """
-import asyncio, base64, datetime, io, ipaddress, json, pathlib, shutil, ssl, subprocess, sys, tempfile
+import asyncio, base64, contextlib, datetime, io, ipaddress, json, pathlib, shutil, ssl, subprocess, sys, tempfile
 
 import aiohttp, av, numpy as np
 from aiohttp import web
@@ -254,7 +254,7 @@ async def main():
             for t in ("mousePressed", "mouseReleased"):
                 await p.cmd("Input.dispatchMouseEvent", type=t, x=600, y=400, button="left", clickCount=1)
             await p.until("document.pointerLockElement===touch", "khoá chuột")
-            assert await p.js("getComputedStyle($('#bar')).display") == "none", "thanh công cụ phải ẩn khi đang điều khiển"
+            await p.until("getComputedStyle($('#bar')).display==='none'", "thanh công cụ ẩn khi đang điều khiển")
             await asyncio.sleep(0.2)
             pc.take()
             for rot, want in enumerate([(30, 10), (10, -30), (-30, -10), (-10, 30)]):
@@ -329,10 +329,20 @@ async def main():
                 assert abs(dx - want[0] * 110) < 1 and abs(dy - want[1] * 110) < 1, (rot, dx, dy)
             print("điện thoại: chạm và trackpad đúng khi xoay")
     finally:
+        # đóng qua DevTools: Chrome mở từ cửa sổ quản trị tự chạy lại bằng tiến trình khác, terminate() chỉ tắt cái vỏ
+        with contextlib.suppress(Exception):
+            async with aiohttp.ClientSession() as http:
+                v = await (await http.get(f"http://127.0.0.1:{port}/json/version")).json()
+                await Page(http, await http.ws_connect(v["webSocketDebuggerUrl"])).cmd("Browser.close")
         chrome.terminate()
-        chrome.wait()
         await pc.runner.cleanup()
-        shutil.rmtree(tmp, ignore_errors=True)
+        for _ in range(100):  # còn tiến trình Chrome nào thì hồ sơ còn bị giữ, không xoá được
+            shutil.rmtree(tmp, ignore_errors=True)
+            if not tmp.exists():
+                break
+            await asyncio.sleep(0.1)
+        else:
+            raise AssertionError(f"Chrome của bài thử chưa thoát, còn giữ {tmp}")
     print("web_client_test OK")
 
 
