@@ -5,18 +5,18 @@ App chạy với --test: chỉ nghe 127.0.0.1, không quảng bá, không đụn
 thẳng vào cửa sổ đó, không đụng chuột phím thật.
 Chạy: bash build_host.sh && python tests/pc_view_test.py [--shots thư_mục]
 """
-import asyncio, contextlib, ctypes, ctypes.wintypes as wt, hashlib, io, json, msvcrt, os, pathlib, shutil, struct, subprocess, sys, tempfile, time
+import asyncio, contextlib, ctypes, ctypes.wintypes as wt, hashlib, io, json, os, pathlib, shutil, struct, subprocess, sys, tempfile, time
 
 import aiohttp, numpy as np
 from PIL import Image
-from web_client_test import COLORS, CORNERS, ROOT, FakePC, UdpPC, corner_xy, h264_frame
+from web_client_test import COLORS, CORNERS, ROOT, FakePC, UdpPC, corner_xy, h264_frame, hidden
 
 u, g = ctypes.windll.user32, ctypes.windll.gdi32
 u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 for f in (g.CreateCompatibleBitmap, g.CreateCompatibleDC, g.SelectObject, u.GetDC):
     f.restype = ctypes.c_void_p
 u.PostMessageW.argtypes = u.SendMessageW.argtypes = (wt.HWND, wt.UINT, ctypes.c_size_t, ctypes.c_ssize_t)
-u.SendMessageW.restype, u.GetSubMenu.restype, u.CreateDesktopW.restype = ctypes.c_ssize_t, wt.HMENU, wt.HANDLE
+u.SendMessageW.restype, u.GetSubMenu.restype = ctypes.c_ssize_t, wt.HMENU
 u.GetMenuItemCount.argtypes, u.GetSubMenu.argtypes, u.GetMenuState.argtypes = [wt.HMENU], [wt.HMENU, ctypes.c_int], [wt.HMENU, wt.UINT, wt.UINT]
 u.GetMenuStringW.argtypes = [wt.HMENU, wt.UINT, wt.LPWSTR, ctypes.c_int, wt.UINT]
 WM_COMMAND, WM_SETTEXT, WM_CLOSE, WM_KILLFOCUS = 0x111, 0x0C, 0x10, 0x08
@@ -521,26 +521,8 @@ async def main(shots=None):
     print("pc_view_test OK")
 
 
-def hidden(args):
-    """Chạy lại file này trên một desktop Windows riêng, ẩn; trả về mã thoát. subprocess không cho chọn desktop nên gọi thẳng CreateProcessW."""
-    k = ctypes.WinDLL("kernel32", use_last_error=True)
-    k.WaitForSingleObject.argtypes, k.GetExitCodeProcess.argtypes = [wt.HANDLE, wt.DWORD], [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
-    name = f"rdtest{os.getpid()}"
-    assert u.CreateDesktopW(name, None, None, 0, 0x10000000, None), ctypes.WinError()  # GENERIC_ALL; tự mất khi hết tiến trình dùng
-    out = [msvcrt.get_osfhandle(f) for f in (1, 2)]
-    for h in out:
-        os.set_handle_inheritable(h, True)
-    desk = ctypes.create_unicode_buffer("winsta0\\" + name)
-    si = struct.pack("I4xQQQ8I2H4xQQQQ", 104, 0, ctypes.addressof(desk), 0, *[0] * 7, 0x100, 0, 0, 0, 0, *out)  # STARTUPINFOW, STARTF_USESTDHANDLES
-    pi, code = (wt.HANDLE * 3)(), wt.DWORD(1)
-    cmd = ctypes.create_unicode_buffer(subprocess.list2cmdline([sys.executable, __file__, "--here", *args]))
-    assert k.CreateProcessW(None, cmd, None, None, True, 0, None, None, si, pi), ctypes.WinError(ctypes.get_last_error())
-    k.WaitForSingleObject(pi[0], 90000), k.GetExitCodeProcess(pi[0], ctypes.byref(code))
-    return code.value
-
-
 if __name__ == "__main__":
     if sys.argv[1:2] != ["--here"]:
-        sys.exit(hidden(sys.argv[1:]))
+        sys.exit(hidden(__file__, *sys.argv[1:]))
     sys.stdout.reconfigure(encoding="utf-8")
     asyncio.run(asyncio.wait_for(main(sys.argv[3] if sys.argv[2:3] == ["--shots"] else None), 75))

@@ -1,6 +1,6 @@
 """Thử remote_desktop.html trong Chrome/Edge chạy ẩn với một PC giả (HTTPS + WebSocket + hình H.264 thật).
 
-Không gửi chuột phím vào máy đang chạy: PC giả chỉ ghi lại tin nhắn trang gửi đi.
+Không gửi chuột phím vào máy đang chạy: PC giả chỉ ghi lại tin nhắn trang gửi đi. Trên Windows, Chrome chạy ở một desktop riêng, ẩn.
 Chạy: python tests/web_client_test.py      Cần: aiohttp, cryptography, av, numpy, pillow
 """
 import asyncio, base64, contextlib, datetime, functools, io, ipaddress, json, os, pathlib, shutil, ssl, struct, subprocess, sys, tempfile, time
@@ -52,7 +52,8 @@ class FakePC:
         now = datetime.datetime.now(datetime.timezone.utc)
         crt = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(1)
                .not_valid_before(now - datetime.timedelta(1)).not_valid_after(now + datetime.timedelta(9))
-               .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), False)
+               .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(i)) for i in  # như PC thật: cả dải /24
+                                                           ("127.0.0.1", *ipaddress.ip_network("192.168.0.0/24").hosts())]), False)
                .sign(key, hashes.SHA256()))
         pem = tmp / "cert.pem"
         pem.write_bytes(crt.public_bytes(serialization.Encoding.PEM) + key.private_bytes(
@@ -267,6 +268,29 @@ async def check_rotation(p, vw, vh, rotate, what):
     await p.js("setRot(0)")
 
 
+def hidden(file, *args):
+    """Chạy lại file trên một desktop Windows riêng, ẩn; trả về mã thoát. Cửa sổ thử không hiện, không giành focus; trang khoá bàn phím
+    (keyboard.lock) thì Chrome chỉ bắt phím ở desktop đó, không nuốt phím Alt, Ctrl, Win của người đang dùng máy.
+    subprocess không cho chọn desktop nên gọi thẳng CreateProcessW."""
+    import ctypes, ctypes.wintypes as wt, msvcrt
+
+    u, k = ctypes.WinDLL("user32", use_last_error=True), ctypes.WinDLL("kernel32", use_last_error=True)
+    u.CreateDesktopW.restype = wt.HANDLE
+    k.WaitForSingleObject.argtypes, k.GetExitCodeProcess.argtypes = [wt.HANDLE, wt.DWORD], [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+    name = f"rdtest{os.getpid()}"
+    assert u.CreateDesktopW(name, None, None, 0, 0x10000000, None), ctypes.WinError(ctypes.get_last_error())  # GENERIC_ALL; tự mất khi hết tiến trình dùng
+    out = [msvcrt.get_osfhandle(f) for f in (1, 2)]
+    for h in out:
+        os.set_handle_inheritable(h, True)
+    desk = ctypes.create_unicode_buffer("winsta0\\" + name)
+    si = struct.pack("I4xQQQ8I2H4xQQQQ", 104, 0, ctypes.addressof(desk), 0, *[0] * 7, 0x100, 0, 0, 0, 0, *out)  # STARTUPINFOW, STARTF_USESTDHANDLES
+    pi, code = (wt.HANDLE * 3)(), wt.DWORD(1)
+    cmd = ctypes.create_unicode_buffer(subprocess.list2cmdline([sys.executable, file, "--here", *args]))
+    assert k.CreateProcessW(None, cmd, None, None, True, 0, None, None, si, pi), ctypes.WinError(ctypes.get_last_error())
+    k.WaitForSingleObject(pi[0], 90000), k.GetExitCodeProcess(pi[0], ctypes.byref(code))
+    return code.value
+
+
 async def main():
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="rdweb"))
     pc = FakePC()
@@ -274,7 +298,8 @@ async def main():
     exe = next(filter(None, map(shutil.which, ("google-chrome", "chromium", "msedge"))), None) or next(
         p for p in ("C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")
         if pathlib.Path(p).exists())
-    chrome = subprocess.Popen([exe, "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={tmp / 'profile'}", "--no-first-run",
+    # do-not-de-elevate: mở từ cửa sổ quản trị thì Chrome không tự chạy lại qua Explorer, tức là không nhảy về desktop thật
+    chrome = subprocess.Popen([exe, "--headless=new", "--do-not-de-elevate", "--remote-debugging-port=0", f"--user-data-dir={tmp / 'profile'}", "--no-first-run",
                                "--mute-audio", "--ignore-certificate-errors", "--window-size=1280,800", "about:blank"], stderr=subprocess.DEVNULL)
     try:
         port_file = tmp / "profile" / "DevToolsActivePort"
@@ -433,7 +458,7 @@ async def main():
                 assert abs(dx - want[0] * 110) < 1 and abs(dy - want[1] * 110) < 1, (rot, dx, dy)
             print("điện thoại: chạm và trackpad đúng khi xoay")
     finally:
-        # đóng qua DevTools: Chrome mở từ cửa sổ quản trị tự chạy lại bằng tiến trình khác, terminate() chỉ tắt cái vỏ
+        # đóng qua DevTools: terminate() có thể chỉ tắt tiến trình đầu, để sót các tiến trình con
         with contextlib.suppress(Exception):
             async with aiohttp.ClientSession() as http:
                 v = await (await http.get(f"http://127.0.0.1:{port}/json/version")).json()
@@ -451,5 +476,7 @@ async def main():
 
 
 if __name__ == "__main__":
+    if os.name == "nt" and sys.argv[1:2] != ["--here"]:
+        sys.exit(hidden(__file__, *sys.argv[1:]))
     sys.stdout.reconfigure(encoding="utf-8")
     asyncio.run(asyncio.wait_for(main(), 60))
