@@ -95,6 +95,7 @@ static PCCERT_CONTEXT g_cert;
 static HWND g_hwnd;  // cửa sổ chính (null khi self-test)
 // --test (bộ thử tự động): chỉ nghe 127.0.0.1, không quảng bá, không dò mạng, cửa sổ nằm ngoài màn hình và không giành focus.
 static bool g_test;
+static bool g_min;  // --show=min: mở thu nhỏ, không giành focus
 static std::mutex g_logmu;
 static std::vector<string> g_logq;
 #define WM_APP_LOG (WM_APP + 1)
@@ -3484,7 +3485,7 @@ static bool installed_copy() {  // chạy từ thư mục bộ cài đã cài (k
                          RRF_RT_REG_SZ, nullptr, b, &n) &&
            !lstrcmpiW(b, g_dir.c_str());
 }
-static void update_now(Release r) {
+static void update_now(Release r, bool byself) {
     if (g_updating.exchange(true)) return;
     logf("Đang tải Remote Desk %s…", r.tag.c_str());
     size_t h = r.url.find('/', 8);
@@ -3494,8 +3495,8 @@ static void update_now(Release r) {
     GetTempPathW(MAX_PATH, tmp);
     std::wstring exe = std::wstring(tmp) + L"RemoteDesk-Setup-" + wide(safe_name(r.tag)) + L".exe";
     if (ok) ok = (bool)(std::ofstream(std::filesystem::path(exe), std::ios::binary) << body);
-    // /D phải đứng cuối và không có ngoặc kép (quy ước NSIS)
-    std::wstring args = L"/S /R /D=" + g_dir;
+    // /D phải đứng cuối và không có ngoặc kép (quy ước NSIS). Tự cập nhật thì mở lại thu nhỏ, không nhảy ra trước game đang chơi.
+    std::wstring args = std::wstring(byself ? L"/S /R=min" : L"/S /R") + L" /D=" + g_dir;
     if (ok) ok = (INT_PTR)ShellExecuteW(nullptr, L"open", exe.c_str(), args.c_str(), nullptr, SW_HIDE) > 32;
     if (ok) {
         logf("Đang cài Remote Desk %s, app sẽ tự mở lại", r.tag.c_str());
@@ -3538,7 +3539,9 @@ static void update_loop() {
             std::lock_guard g(g_cmu);
             idle = !g_current;
         }
-        if (!r.tag.empty() && g_autoupdate && idle && installed_copy()) update_now(r);
+        // người ngồi ở đây đang điều khiển PC khác, iPhone hay đang mở hộp thoại (cửa sổ chính bị khoá): cài là tắt mất, để lần sau
+        idle = idle && IsWindowEnabled(g_hwnd) && !FindWindowW(L"RemoteDeskView", nullptr) && !FindWindowW(L"RemoteDeskVnc", nullptr);
+        if (!r.tag.empty() && g_autoupdate && idle && installed_copy()) update_now(r, true);
     }
 }
 
@@ -6459,7 +6462,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             vnc_dialog();
         } else if (LOWORD(wp) == ID_UPDATE) {  // bản zip/tự build: mở trang tải; bản đã cài: cập nhật ngay
             if (latest_update().tag.empty()) go(check_now);
-            else if (installed_copy()) go(update_now, latest_update());
+            else if (installed_copy()) go(update_now, latest_update(), false);
             else ShellExecuteW(h, L"open", RELEASES, nullptr, nullptr, SW_SHOWNORMAL);
         } else if (LOWORD(wp) == ID_FORGET) {
             if (MessageBoxW(h, L"Mọi iPhone, TV, trình duyệt đã ghép sẽ phải đăng nhập lại bằng mật khẩu, và phiên đang phát bị ngắt.",
@@ -6621,7 +6624,7 @@ static void run_ui() {
     go(pc_probe_loop);
     if (g_test) SetWindowPos(g_hwnd, nullptr, GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 2000, 100, 0, 0,
                              SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    ShowWindow(g_hwnd, g_test ? SW_SHOWNOACTIVATE : SW_SHOW);
+    ShowWindow(g_hwnd, g_min ? SW_SHOWMINNOACTIVE : g_test ? SW_SHOWNOACTIVATE : SW_SHOW);
     if (!has_account()) account_dialog();  // lần đầu chạy: tạo tài khoản ngay
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0)
@@ -7326,6 +7329,7 @@ int main(int argc, char** argv) {
         }
         if (a == "--port" && i + 1 < argc) g_port = atoi(argv[++i]);
         if (a == "--test") g_test = true;
+        if (a == "--show=min") g_min = true;  // bộ cài mở lại app sau khi tự cập nhật
         if (a == "--data" && i + 1 < argc) g_dir = wide(argv[++i]);  // thư mục dữ liệu riêng (bộ thử tự động)
         if (a == "--theme" && i + 1 < argc) g_force_theme = string(argv[++i]) == "dark";
         if (a == "--upnp-check") {  // chỉ hỏi router (không mở cổng): có UPnP không, IP công khai là gì
