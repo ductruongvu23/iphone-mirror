@@ -3913,6 +3913,8 @@ static string unhex(const string& h) {
 }
 static string g_vnc_addr, g_vnc_pass;  // iPhone (TrollVNC) dùng lần trước
 
+static bool g_awake = false;  // cắm điện thì PC không tự ngủ, lúc nào gọi cũng vào được
+
 static std::wstring ini_path() { return g_dir + L"\\remote_settings.ini"; }
 static int pick(const int* v, int n, int x, int def) {
     for (int i = 0; i < n; i++) if (v[i] == x) return i;
@@ -3928,6 +3930,7 @@ static void load_settings() {
     g_hevc = GetPrivateProfileIntW(L"stream", L"hevc", 1, ini.c_str()) != 0;
     g_disp = std::clamp((int)GetPrivateProfileIntW(L"stream", L"display", 0, ini.c_str()), 0, 2);
     g_autoupdate = GetPrivateProfileIntW(L"app", L"autoupdate", 1, ini.c_str()) != 0;  // 0: chỉ báo, không tự cài
+    g_awake = GetPrivateProfileIntW(L"app", L"awake", 0, ini.c_str()) != 0;
     g_remote = GetPrivateProfileIntW(L"net", L"remote", 0, ini.c_str()) != 0;
     g_sound = GetPrivateProfileIntW(L"view", L"sound", 1, ini.c_str()) != 0;
     g_clip = GetPrivateProfileIntW(L"view", L"clip", 1, ini.c_str()) != 0;
@@ -3951,6 +3954,7 @@ static void save_settings() {
     WritePrivateProfileStringW(L"stream", L"hevc", g_hevc ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"stream", L"display", std::to_wstring(g_disp).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"net", L"remote", g_remote ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"app", L"awake", g_awake ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"view", L"sound", g_sound ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"view", L"clip", g_clip ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"view", L"arrow", g_arrow ? L"1" : L"0", ini.c_str());
@@ -4525,7 +4529,7 @@ static void append_logs() {
 }
 static void sync_sel() {  // mức đang chọn; giá trị lẻ (chỉnh từ iPhone) thì không mức nào sáng, ghi số vào tên hàng
     set_sel(0, pick(RES_W, 4, g_width, -1), g_width, L" px"), set_sel(1, pick(FPS_V, 4, g_fps, -1), g_fps);
-    set_sel(2, pick(RATE_V, 5, g_mbps, -1), g_mbps), set_sel(3, g_hevc), set_sel(4, g_remote), set_sel(5, g_disp);
+    set_sel(2, pick(RATE_V, 5, g_mbps, -1), g_mbps), set_sel(3, g_hevc), set_sel(4, g_remote), set_sel(5, g_disp), set_sel(6, g_awake);
 }
 static void apply_setting(int grp, int v) {  // v: giá trị (độ phân giải, fps, Mbps) hoặc 0/1
     if (grp == 0) g_width = v;
@@ -4534,9 +4538,10 @@ static void apply_setting(int grp, int v) {  // v: giá trị (độ phân giả
     if (grp == 3) g_hevc = v == 1;
     if (grp == 4) g_remote = v == 1;  // luồng nền tự mở/đóng cổng router
     if (grp == 5) g_disp = v;
+    if (grp == 6) g_awake = v == 1;
     sync_sel();
     save_settings();
-    if (grp == 4) return;
+    if (grp == 4 || grp == 6) return;
     std::lock_guard g(g_cmu);
     if (g_current && grp == 5) g_current->disp = -1;  // chọn trên PC thì thắng lựa chọn của TV
     if (g_current) g_current->restart = true;  // phát lại ngay với cài đặt mới, iPhone không phải nối lại
@@ -5444,7 +5449,7 @@ static int view_session(View& v, std::wstring& why, bool was_live) {
     if (!t) {
         if (d.strange) return VE_CERT;
         why = L"Không kết nối được tới " + v.who() +
-              L". Kiểm tra PC đó đang bật, Remote Desk đang mở, và hai máy cùng mạng (hoặc PC đó đã bật \"Từ Internet\" hay Tailscale).";
+              L". Kiểm tra PC đó đang bật và không ngủ, Remote Desk đang mở, và hai máy cùng mạng (hoặc PC đó đã bật \"Từ Internet\" hay Tailscale).";
         return was_live ? VE_RETRY : VE_FAIL;
     }
     uint8_t rk[16];
@@ -6092,15 +6097,13 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             ShowWindow(v->video, SW_SHOWNA);
             if (v->game) view_game(*v, true);  // nối lại: đăng ký chuột cho cửa sổ hình mới
             if (GetForegroundWindow() == h) SetFocus(v->video);
-            SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);  // xem phim, họp: màn hình máy này không tự tắt
-            g_clip_last.clear(), clip_changed();                           // chữ đã chép từ trước khi kết nối cũng dán được bên kia
+            g_clip_last.clear(), clip_changed();  // chữ đã chép từ trước khi kết nối cũng dán được bên kia
             return 0;
         }
         if (wp == VM_LOST || wp == VM_END) {
             if (g_panel) DestroyWindow(g_panel);
             if (v->video) ShowWindow(v->video, SW_HIDE);
             view_clip(*v);
-            SetThreadExecutionState(ES_CONTINUOUS);
         }
         if (wp == VM_LOST) view_status(*v, L"Mất kết nối, đang nối lại…");
         if (wp == VM_END && (lp == VE_LOGIN || lp == VE_CERT)) {
@@ -6119,7 +6122,6 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (v->hook) UnhookWindowsHookEx(v->hook), v->hook = nullptr;
         if (v->game) view_game(*v, false);
         ClipCursor(nullptr);
-        SetThreadExecutionState(ES_CONTINUOUS);
         {
             std::lock_guard g(v->sm);
             if (v->s != INVALID_SOCKET) shutdown(v->s, SD_BOTH);  // luồng mạng đang chờ đọc: cho nó thoát
@@ -6448,6 +6450,17 @@ static std::vector<std::wstring> pick_files() {
     return v;
 }
 
+// Luồng giao diện, mỗi giây. Máy đời mới tắt màn hình là ngủ chờ: Windows dừng app, không thiết bị nào gọi vào được.
+static void stay_awake() {
+    static EXECUTION_STATE cur = ES_CONTINUOUS;
+    SYSTEM_POWER_STATUS p{};
+    GetSystemPowerStatus(&p);
+    EXECUTION_STATE want = ES_CONTINUOUS;
+    if (g_awake && p.ACLineStatus) want |= ES_SYSTEM_REQUIRED;  // chạy pin thì cứ để ngủ
+    if (g_view && g_view->live) want |= ES_DISPLAY_REQUIRED;     // đang xem PC khác (phim, họp): màn hình máy này không tự tắt
+    if (want != cur) SetThreadExecutionState(cur = want);
+}
+
 static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_APP_LOG: append_logs(); return 0;
@@ -6463,7 +6476,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_CONTEXTMENU: pc_menu(GetDlgCtrlID((HWND)wp) - ID_PCGO, {(short)LOWORD(lp), (short)HIWORD(lp)}); return 0;
-    case WM_TIMER: refresh_status(); return 0;
+    case WM_TIMER: refresh_status(), stay_awake(); return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paint(h); return 0;
     case WM_DRAWITEM: draw_item((DRAWITEMSTRUCT*)lp); return TRUE;
@@ -6584,15 +6597,17 @@ static void run_ui() {
 
     // Thiết bị: ai vào được máy này, và vào từ đâu
     g_mkpage = PG_DEVICES;
-    g_rules.push_back({PG_DEVICES, Y0, 3 * 54, 3, false});
+    g_rules.push_back({PG_DEVICES, Y0, 4 * 54, 4, false});
     row(Y0, L"", L"iPhone, TV, trình duyệt và PC khác đăng nhập vào máy này bằng tài khoản này.", &h_acct);
     h_accbtn = button(L"", X1 - BTN_W, Y0 + 10, BTN_W, ID_ACCOUNT);
     h_devs = row(Y0 + 54, L"Thiết bị đã đăng nhập", L"");
     h_forget = button(L"Đăng xuất hết", X1 - BTN_W, Y0 + 64, BTN_W, ID_FORGET);
     row(Y0 + 108, L"iPhone mới", L"Quét mã là vào thẳng, không phải gõ địa chỉ hay mật khẩu.");
     button(L"Ghép bằng mã QR", X1 - BTN_W, Y0 + 118, BTN_W, ID_PAIR);
-    label(L"Vào từ ngoài nhà", X0, Y0 + 186, 400, 22, F_SECTION, R_INK);
-    constexpr int Y1 = Y0 + 214;
+    row(Y0 + 162, L"Luôn thức khi cắm điện", L"PC ngủ thì không thiết bị nào vào được. Bật mục này thì màn hình vẫn tự tắt nhưng PC không ngủ.");
+    segmented(6, {L"Tắt", L"Bật"}, X1 - BTN_W, Y0 + 173, BTN_W);
+    label(L"Vào từ ngoài nhà", X0, Y0 + 240, 400, 22, F_SECTION, R_INK);
+    constexpr int Y1 = Y0 + 268;
     g_rules.push_back({PG_DEVICES, Y1, 2 * 54, 2, false});
     row(Y1, L"Từ Internet", L"Mở cổng trên router để thiết bị dùng 4G hay Wi‑Fi nơi khác vào thẳng máy này.");
     segmented(4, {L"Tắt", L"Bật"}, X1 - BTN_W, Y1 + 11, BTN_W);
@@ -7241,6 +7256,13 @@ static int self_test() {
             CHECK(busy || (hit > 5 && hit > 10 * miss));
         }
     }
+    // Luôn thức khi cắm điện: bật thì giữ, tắt là trả lại ngay (SetThreadExecutionState trả về trạng thái trước đó)
+    SYSTEM_POWER_STATUS ps{};
+    GetSystemPowerStatus(&ps);
+    g_awake = true, stay_awake();
+    CHECK(!ps.ACLineStatus || (SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) & ES_SYSTEM_REQUIRED));
+    g_awake = false, stay_awake();
+    CHECK(!(SetThreadExecutionState(ES_CONTINUOUS) & ES_SYSTEM_REQUIRED));
     // Chụp màn hình (chỉ đọc)
     Capture cap;
     bool can = cap.init();
