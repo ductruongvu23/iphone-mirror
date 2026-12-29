@@ -151,13 +151,19 @@ class App:
 
     async def context(self, h, take=None):
         """Mở menu chuột phải của một máy trong lưới (như Shift+F10), chọn mục thứ take bằng phím mũi tên rồi Enter; None thì Esc."""
-        u.PostMessageW(self.main, 0x7B, h, -1)
-        pop = (await until(lambda: windows(self.p.pid, "#32768"), "menu của một máy"))[0]
-        items = [t for t, *_ in menu_items(u.SendMessageW(pop, 0x1E1, 0, 0))]  # MN_GETHMENU
-        for vk in [0x1B] if take is None else [0x28] * (take + 1) + [0x0D]:
-            u.PostMessageW(self.main, 0x100, vk, 1)
-        await until(lambda: not windows(self.p.pid, "#32768"), "menu đóng")
-        return items
+        link = ctypes.windll.kernel32.GetCurrentThreadId(), u.GetWindowThreadProcessId(self.main, None)
+        u.AttachThreadInput(*link, True)
+        u.SetKeyboardState((ctypes.c_ubyte * 256)())  # người ngồi ở máy đang giữ nút chuột thì menu của Windows bỏ qua bàn phím
+        try:
+            u.PostMessageW(self.main, 0x7B, h, -1)
+            pop = (await until(lambda: windows(self.p.pid, "#32768"), "menu của một máy"))[0]
+            items = [t for t, *_ in menu_items(u.SendMessageW(pop, 0x1E1, 0, 0))]  # MN_GETHMENU
+            for vk in [0x1B] if take is None else [0x28] * (take + 1) + [0x0D]:
+                u.PostMessageW(self.main, 0x100, vk, 1)
+            await until(lambda: not windows(self.p.pid, "#32768"), "menu đóng")
+            return items
+        finally:
+            u.AttachThreadInput(*link, False)
 
     def mouse(self, msg, x, y, wp=0):
         u.PostMessageW(self.video(), msg, wp, int(y) << 16 | int(x) & 0xFFFF)
@@ -470,8 +476,11 @@ async def link(shots=None):
         await until(lambda: udp.peer, "cửa sổ trả đúng thử thách UDP")
         pc.frame = yellow
         await until(lambda: corner() == "Y", "hình qua UDP")
-        pc.hold = True
-        await asyncio.sleep(0.06)
+        while pc.hold is False or time.time() - udp.sent > 0.15:  # im quá 300 ms thì cửa sổ nhận khung TCP là đúng: máy bận thì làm lại
+            pc.hold = False
+            await asyncio.sleep(0.2)
+            pc.hold = True
+            await asyncio.sleep(0.06)
         await pc.socks[-1].send_bytes(red)
         await asyncio.sleep(0.1)
         assert corner() == "Y", "khung TCP tới trễ không được đè lên hình UDP"

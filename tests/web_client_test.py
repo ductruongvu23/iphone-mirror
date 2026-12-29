@@ -3,7 +3,7 @@
 Không gửi chuột phím vào máy đang chạy: PC giả chỉ ghi lại tin nhắn trang gửi đi.
 Chạy: python tests/web_client_test.py      Cần: aiohttp, cryptography, av, numpy, pillow
 """
-import asyncio, base64, contextlib, datetime, functools, io, ipaddress, json, os, pathlib, shutil, ssl, struct, subprocess, sys, tempfile
+import asyncio, base64, contextlib, datetime, functools, io, ipaddress, json, os, pathlib, shutil, ssl, struct, subprocess, sys, tempfile, time
 
 import aiohttp, av, numpy as np
 from aiohttp import web
@@ -157,6 +157,7 @@ class UdpPC(asyncio.DatagramProtocol):
         self.gcm, self.rng = AESGCM(self.key), np.random.default_rng(1)
         self.seq = self.up = self.no = self.skip = 0  # skip: số khung sắp tới mất trọn
         self.peer, self.stats, self.on = None, [0] * 4, True  # stats: mảnh nhận, mảnh dựng lại, khung mất, khung vừa giao
+        self.sent = 0  # lúc gửi khung gần nhất
 
     def connection_made(self, tr):
         self.tr = tr
@@ -181,7 +182,7 @@ class UdpPC(asyncio.DatagramProtocol):
     def send(self, frame):
         if not self.peer or not self.on:
             return False
-        self.no += 1
+        self.no, self.sent = self.no + 1, time.time()
         if self.skip:
             self.skip -= 1
             return True
