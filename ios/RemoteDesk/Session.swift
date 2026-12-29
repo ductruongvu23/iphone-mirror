@@ -4,6 +4,7 @@ import GameController
 import Network
 import QuartzCore
 import Security
+import UIKit
 
 /// Khoá thiết bị PC cấp khi đăng nhập đúng tài khoản. Cất trong Keychain, chỉ trên máy này, đọc được sau lần mở khoá
 /// máy đầu tiên. Các lần sau app vào thẳng bằng khoá, không lưu và không gửi lại mật khẩu.
@@ -335,7 +336,7 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
         current = candidates[attempt]
         let last = attempt + 1 >= candidates.count
         // Tin đăng nhập: khoá thiết bị nếu đã có, tài khoản nếu vừa nhập mật khẩu, và báo giải mã được HEVC
-        var auth: [String: Any] = ["hevc": true, "udp": true, "audio": sound]
+        var auth: [String: Any] = ["hevc": true, "udp": true, "audio": sound, "clip": true]
         if let tok = Keychain.get(host.address) { auth["token"] = tok }
         if let password, !password.isEmpty {
             auth["user"] = host.user ?? ""
@@ -520,7 +521,7 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
         guard let d = s.data(using: .utf8), let m = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
               let type = m["t"] as? String else { return }
         let c = m["c"] as? Double, e = m["enc"] as? String, sz = m["size"] as? [Int], addrs = m["addrs"] as? [String]
-        let fileID = m["id"] as? String, fileName = m["name"] as? String, q = m["q"] as? [Int], disp = m["disp"] as? [Int]
+        let fileID = m["id"] as? String, fileName = m["name"] as? String, q = m["q"] as? [Int], disp = m["disp"] as? [Int], text = m["s"] as? String
         if type == "hello", let tok = m["token"] as? String, tok.count == 64 { Keychain.set(host.address, tok) }  // vừa đăng nhập
         if type == "badlogin" { Keychain.delete(host.address) }  // khoá cũ bị thu hồi (PC đổi tài khoản / đăng xuất hết)
         DispatchQueue.main.async { [self] in
@@ -537,6 +538,8 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
                 startUDP(m["udp"] as? [String: Any])
                 startPad()
                 onHostUpdate?(host)
+            case "clip":  // vừa chép chữ trên PC: dán được ngay trên iPhone
+                if let text { UIPasteboard.general.string = text }
             case "badlogin":
                 state = .badLogin
             case "badpair":
