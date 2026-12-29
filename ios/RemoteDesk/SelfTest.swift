@@ -46,6 +46,9 @@ enum SelfTest {
         for part in [[0x46, 0x01, 0x10], vps, hsps, hpps, hidr] as [[UInt8]] { hp += start + part }
         let (hps, havcc) = VideoRenderer.split(hp, from: 1, hevc: true)
         check(hps?.count == 3 && havcc == Data([0, 0, 0, 4] + hidr), "tách HEVC")
+        let pcm = Speaker.buffer(Data([4, 0x00, 0x40, 0x00, 0xC0, 0xFF, 0x7F, 0x00, 0x80]))  // 2 mẫu: (0,5; −0,5), (1; −1)
+        let left = pcm.map { [$0.floatChannelData![0][0], $0.floatChannelData![0][1]] }, right = pcm.map { [$0.floatChannelData![1][0], $0.floatChannelData![1][1]] }
+        check(pcm?.frameLength == 2 && left == [0.5, 32_767 / 32_768] && right == [-0.5, -1] && Speaker.buffer(Data([4])) == nil, "tiếng PC -> loa")
         let pm = Session.padMessage(buttons: [(true, 0x1000), (false, 0x2000), (true, 8)], lt: 1, rt: 0.5, sticks: [1, -1, 0, 2])
         check(pm["b"] as? Int == 0x1008 && pm["lt"] as? Int == 255 && pm["rt"] as? Int == 128 && pm["ly"] as? Int == -32767 && pm["ry"] as? Int == 32767, "tay cầm -> XInput")
         if let hps, let f = VideoRenderer.makeFormat(hps, hevc: true) {

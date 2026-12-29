@@ -128,7 +128,28 @@ function newDecoder(codec) {
   });
   dec.configure({ codec, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware' });
 }
+// Tiếng của PC: 48 kHz, 2 kênh, 16 bit, mỗi gói ~10 ms, xếp nối đuôi nhau. Cạn thì đệm lại 40 ms cho khỏi rè, dồn quá thì bỏ bớt cho khỏi
+// trễ. Trình duyệt chỉ cho phát sau lần chạm, bấm đầu tiên.
+let actx, playAt = 0, sound = store.get('sound') !== '0';
+for (const e of ['pointerdown', 'pointerup', 'touchend', 'keydown']) addEventListener(e, () => {
+  if (!sound) return;
+  actx ??= new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+  if (actx.state !== 'running') actx.resume();
+}, true);
+function onSound(buf) {
+  if (!sound || actx?.state !== 'running') return;
+  const pcm = new Int16Array(buf.slice(1)), n = pcm.length >> 1, now = actx.currentTime;
+  if (playAt < now) playAt = now + .04;
+  if (playAt > now + .15) return;
+  const b = actx.createBuffer(2, n, 48000), l = b.getChannelData(0), r = b.getChannelData(1);
+  for (let i = 0; i < n; i++) { l[i] = pcm[2 * i] / 32768; r[i] = pcm[2 * i + 1] / 32768; }
+  const src = actx.createBufferSource();
+  src.buffer = b; src.connect(actx.destination); src.start(playAt);
+  playAt += n / 48000;
+}
+function setSound(on) { sound = !!on; store.set('sound', on); send({ t: 'audio', on }); }  // tắt thì PC thôi gửi, đỡ tốn mạng
 function onVideo(buf) {
+  if (new Uint8Array(buf, 0, 1)[0] === 4) return onSound(buf);
   const u = new Uint8Array(buf), key = (u[0] & 1) === 1, hevc = (u[0] & 2) === 2, data = u.subarray(1);  // bit 0 khoá, bit 1 HEVC
   if (key) { const c = hevc ? hevcCodec(data) : codecFromSps(data); if (c && (!dec || dec.state === 'closed' || dec.codec !== c)) { newDecoder(c); dec.codec = c; } }
   if (!dec || (needKey && !key)) return;
@@ -169,7 +190,7 @@ function connect() {
   let opened = false;
   ws.onopen = () => {
     opened = true;
-    ws.send(JSON.stringify({ token: store.get('token') || undefined, user: cred?.user, pass: cred?.pass, hevc: hevcOK }));
+    ws.send(JSON.stringify({ token: store.get('token') || undefined, user: cred?.user, pass: cred?.pass, hevc: hevcOK, audio: sound }));
   };
   ws.onmessage = e => {
     if (typeof e.data !== 'string') return onVideo(e.data);
@@ -329,6 +350,7 @@ $('#bSet').onclick = () => {
   help('<b>Chất lượng hình</b>' + row('w', 'Độ phân giải', q[0], [[1280, '720p'], [1920, '1080p'], [2560, '1440p'], [0, 'Gốc']]) +
     row('fps', 'Khung hình/giây', q[1], [30, 60, 90, 120].map(v => [v, v])) +
     row('mbps', 'Bitrate (Mbps)', q[2], [5, 10, 20, 30, 50].map(v => [v, v])) +
+    `<label>Tiếng của PC<select onchange="setSound(+this.value)"><option value="1">Bật</option><option value="0"${sound ? '' : ' selected'}>Tắt</option></select></label>` +
     (hevcOK ? row('hevc', 'Mã hoá', q[3], [[0, 'H.264'], [1, 'HEVC']]) : '') +
     (disp[1] > 1 ? row('disp', 'Màn hình', disp[0], [...Array(disp[1])].map((_, i) => [i, i ? 'Thứ ' + (i + 1) : 'Chính'])) : '') +
     '<button onclick="help(\'\')">Xong</button>');
@@ -357,7 +379,7 @@ if (matchMedia('(hover: hover) and (pointer: fine)').matches) {  // có chuột 
   const bFull = document.createElement('button');
   bFull.textContent = 'Bấm vào hình để điều khiển · giữ Esc để thả chuột · Ctrl+Alt+Shift+R: xoay';
   $('#bar').appendChild(bFull);
-  const locked = () => document.pointerLockElement === touch;
+  const locked = () => document.pointerLockElement === touch, MOUSE = ['LMB', 'MMB', 'RMB', 'X1MB', 'X2MB'];
   const grab = async () => {
     try { if (!document.fullscreenElement) await document.documentElement.requestFullscreen(); } catch {}
     try { await navigator.keyboard?.lock(); } catch {}  // toàn màn hình thì Win, Alt+Tab, Esc cũng gửi sang PC kia
@@ -365,9 +387,9 @@ if (matchMedia('(hover: hover) and (pointer: fine)').matches) {  // có chuột 
   };
   touch.addEventListener('mousedown', e => {
     if (!locked()) return grab();
-    send({ t: 'k', keys: ['LMB', 'MMB', 'RMB'][e.button] || 'LMB', d: 1 });
+    send({ t: 'k', keys: MOUSE[e.button], d: 1 });
   });
-  touch.addEventListener('mouseup', e => { if (locked()) send({ t: 'k', keys: ['LMB', 'MMB', 'RMB'][e.button] || 'LMB', d: 0 }); });
+  touch.addEventListener('mouseup', e => { if (locked()) send({ t: 'k', keys: MOUSE[e.button], d: 0 }); });
   touch.addEventListener('contextmenu', e => e.preventDefault());
   touch.addEventListener('mousemove', e => {
     if (!locked() || !(e.movementX || e.movementY)) return;

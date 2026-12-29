@@ -223,6 +223,15 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
     @Published var stats = StatsStyle(rawValue: Session.pref("stats", "full")) ?? .full { didSet { UserDefaults.standard.set(stats.rawValue, forKey: "stats") } }
     @Published var barFade = Session.pref("barFade", 0.0) { didSet { UserDefaults.standard.set(barFade, forKey: "barFade") } }  // độ mờ thanh công cụ + thông số
     @Published var sideRails = Session.pref("sideRails", true) { didSet { UserDefaults.standard.set(sideRails, forKey: "sideRails") } }  // thông số, nút ở dải đen hai bên hình
+    @Published var sound = Session.pref("sound", true) {  // tắt thì PC thôi gửi, đỡ tốn mạng
+        didSet {
+            UserDefaults.standard.set(sound, forKey: "sound")
+            send(["t": "audio", "on": sound ? 1 : 0])
+            if !sound { speaker.stop() }
+        }
+    }
+    private let speaker = Speaker()
+    @Published var display = [0, 1]  // màn hình PC đang phát, tổng số màn hình
     @Published var quality = StreamQuality()  // PC báo lại mỗi giây trong pong
     private var qualityHold = 0.0
     @Published var lookSens = Session.pref("lookSens", 1.5) { didSet { UserDefaults.standard.set(lookSens, forKey: "lookSens") } }
@@ -326,7 +335,7 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
         current = candidates[attempt]
         let last = attempt + 1 >= candidates.count
         // Tin đăng nhập: khoá thiết bị nếu đã có, tài khoản nếu vừa nhập mật khẩu, và báo giải mã được HEVC
-        var auth: [String: Any] = ["hevc": true, "udp": true]
+        var auth: [String: Any] = ["hevc": true, "udp": true, "audio": sound]
         if let tok = Keychain.get(host.address) { auth["token"] = tok }
         if let password, !password.isEmpty {
             auth["user"] = host.user ?? ""
@@ -354,6 +363,7 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
     func disconnect() {
         closedByUser = true
         stopPad()
+        speaker.stop()
         timer?.invalidate()
         timer = nil
         task?.cancel(with: .normalClosure, reason: nil)
@@ -495,7 +505,7 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
         t.receive { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success(.data(let d)): self.renderer.enqueue(d)
+            case .success(.data(let d)): d.first == Speaker.flag ? self.speaker.play(d) : self.renderer.enqueue(d)
             case .success(.string(let s)): self.handle(s)
             case .failure(let e):
                 DispatchQueue.main.async { self.closed(t, e) }
@@ -510,7 +520,7 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
         guard let d = s.data(using: .utf8), let m = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
               let type = m["t"] as? String else { return }
         let c = m["c"] as? Double, e = m["enc"] as? String, sz = m["size"] as? [Int], addrs = m["addrs"] as? [String]
-        let fileID = m["id"] as? String, fileName = m["name"] as? String, q = m["q"] as? [Int]
+        let fileID = m["id"] as? String, fileName = m["name"] as? String, q = m["q"] as? [Int], disp = m["disp"] as? [Int]
         if type == "hello", let tok = m["token"] as? String, tok.count == 64 { Keychain.set(host.address, tok) }  // vừa đăng nhập
         if type == "badlogin" { Keychain.delete(host.address) }  // khoá cũ bị thu hồi (PC đổi tài khoản / đăng xuất hết)
         DispatchQueue.main.async { [self] in
@@ -541,6 +551,7 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
                 if let c { link.ping = Int(CACurrentMediaTime() * 1000 - c) }
                 link.enc = e ?? ""
                 if let sz, sz.count == 2 { link.size = "\(sz[0])×\(sz[1])" }
+                if let disp, disp.count == 2 { display = disp }
                 if let q, q.count == 4, CACurrentMediaTime() > qualityHold {
                     let now = StreamQuality(width: q[0], fps: q[1], mbps: q[2], hevc: q[3] != 0)
                     if now != quality { quality = now }

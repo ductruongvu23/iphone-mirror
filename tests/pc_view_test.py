@@ -15,7 +15,7 @@ for f in (g.CreateCompatibleBitmap, g.CreateCompatibleDC, g.SelectObject, u.GetD
     f.restype = ctypes.c_void_p
 u.PostMessageW.argtypes = u.SendMessageW.argtypes = (wt.HWND, wt.UINT, ctypes.c_size_t, ctypes.c_ssize_t)
 WM_COMMAND, WM_SETTEXT, WM_CLOSE, WM_KILLFOCUS = 0x111, 0x0C, 0x10, 0x08
-ID_SAVE, ID_PCADD, ID_VROT, ID_VFULL, ID_VGAME, ID_VCLOSE, ID_NAV, ID_PCGO = 104, 130, 131, 132, 133, 135, 300, 400
+ID_SAVE, ID_PCADD, ID_VROT, ID_VFULL, ID_VGAME, ID_VCLOSE, ID_VSOUND, ID_NAV, ID_PCGO = 104, 130, 131, 132, 133, 135, 136, 300, 400
 
 
 def windows(pid, cls, parent=None):
@@ -220,6 +220,19 @@ async def main(shots=None):
         await asyncio.sleep(0.3)
         assert bar() and size(video)[1] < size(app.view())[1]
         print("toàn màn hình: đúng")
+
+        # tiếng: tới đủ, đúng từng mẫu, đúng thứ tự; tắt thì báo PC kia thôi gửi
+        raw = np.fromfile(tmp / "sound.raw", "<i2")
+        raw = raw[: len(raw) // 960 * 960].reshape(-1, 2)
+        n = np.arange(len(raw)) % 30000
+        assert a["audio"] is True and len(raw) > 48000 and (raw[:, 0] == n).all() and (raw[:, 1] == -n).all(), "tiếng bị mất hoặc sai mẫu"
+        await drain()
+        for want in ("tắt", "bật"):
+            app.cmd(app.view(), ID_VSOUND)
+            m = await drain()
+            assert [k for k in m if k["t"] == "audio"] == [{"t": "audio", "on": int(want == "bật")}], m
+            assert any(text(b) == "Tiếng: " + want for b in windows(app.p.pid, "Button", app.view()))
+        print(f"tiếng: đúng từng mẫu trong {len(raw) / 48000:.1f} giây, bật/tắt đúng")
 
         # rớt mạng thì tự nối lại bằng khoá thiết bị; PC kia ngắt thì dừng và báo
         n = len(pc.auth)

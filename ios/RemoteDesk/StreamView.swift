@@ -758,17 +758,39 @@ struct ControlPanel: View {
             tile("Bàn phím", "keyboard", action: keyboard)
             tile("Gửi ảnh", "photo.on.rectangle", action: photos)
             tile("Gửi tệp", "folder", action: files)
+            tile("Xoay màn", "rotate.right") { hide(); rotateScreen() }
+            tile(session.sound ? "Tắt tiếng" : "Bật tiếng", session.sound ? "speaker.wave.2" : "speaker.slash") { session.sound.toggle() }
             tile(session.keysHidden ? "Hiện phím" : "Ẩn phím", session.keysHidden ? "eye" : "eye.slash") { session.keysHidden.toggle() }
             tile("Sửa keymap", "square.grid.3x3", action: edit)
             tile("Thông số: \(session.stats.title)", "speedometer") {
                 let all = StatsStyle.allCases
                 session.stats = all[(all.firstIndex(of: session.stats)! + 1) % all.count]
             }
-            tile("Alt+Tab", "rectangle.stack") { session.tapKey("ALT+TAB") }  // ô thứ 8: lưới 4 cột đủ hàng
+            tile("Alt+Tab", "rectangle.stack") { session.tapKey("ALT+TAB") }
+            tile("Phím Win", "square.grid.2x2") { session.tapKey("WIN") }
+            if session.display[1] > 1 {  // 12 ô: lưới 4 cột đủ hàng
+                tile("Màn hình \(session.display[0] + 1)/\(session.display[1])", "display.2") {
+                    session.send(["t": "quality", "disp": (session.display[0] + 1) % session.display[1]])
+                }
+            } else {
+                tile("Hiện desktop", "menubar.dock.rectangle") { session.tapKey("WIN+D") }
+            }
             tile("Ngắt", "power", tint: .red) { confirmClose = true }  // nằm cạnh ô hay bấm: hỏi trước
         }
         .confirmationDialog("Ngắt kết nối với \(session.host.name)?", isPresented: $confirmClose, titleVisibility: .visible) {
             Button("Ngắt kết nối", role: .destructive, action: close)
+        }
+    }
+
+    /// Dọc ↔ ngang ngay cả khi iPhone đang khoá xoay.
+    private func rotateScreen() {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+        let up = scene.interfaceOrientation.isPortrait
+        if #available(iOS 16, *) {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: up ? .landscapeRight : .portrait))
+        } else {
+            UIDevice.current.setValue((up ? UIInterfaceOrientation.landscapeRight : .portrait).rawValue, forKey: "orientation")
+            UIViewController.attemptRotationToDeviceOrientation()
         }
     }
 

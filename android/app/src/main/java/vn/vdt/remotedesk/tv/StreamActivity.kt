@@ -60,6 +60,7 @@ class StreamActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("rd", Context.MODE_PRIVATE) }
     private var ws: WebSocket? = null
     private var decoder: Decoder? = null
+    private var sound: Sound? = null
     private lateinit var addr: String
     private var user = ""
     private var pass = ""
@@ -181,7 +182,8 @@ class StreamActivity : Activity() {
         ui.post(mouseTick)
         video.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(h: SurfaceHolder) {
-                decoder = Decoder(h.surface) { send(JSONObject().put("t", "key")) }
+                decoder = Decoder(h.surface) { send(JSONObject().put("t", "key")) }.apply { rotation = prefs.getInt("rot", 0) }
+                setSound(prefs.getBoolean("sound", true))
                 connect()
             }
             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {}
@@ -191,6 +193,7 @@ class StreamActivity : Activity() {
                 ws = null
                 decoder?.release()
                 decoder = null
+                setSound(false)
             }
         })
         ui.post(ping)
@@ -203,6 +206,7 @@ class StreamActivity : Activity() {
         ui.removeCallbacksAndMessages(null)
         ws?.close(1000, null)
         decoder?.release()
+        setSound(false)
         super.onDestroy()
     }
 
@@ -226,7 +230,7 @@ class StreamActivity : Activity() {
     private fun connect() {
         ws = client.newWebSocket(Request.Builder().url("wss://$addr/ws").build(), object : WebSocketListener() {
             override fun onOpen(s: WebSocket, r: Response) {
-                val auth = JSONObject().put("hevc", Decoder.hevcSupported)
+                val auth = JSONObject().put("hevc", Decoder.hevcSupported).put("audio", sound != null)
                 prefs.getString("tok:$addr", null)?.let { auth.put("token", it) }
                 if (pass.isNotEmpty()) auth.put("user", user).put("pass", pass)
                 if (prefs.getBoolean("disp2", false)) auth.put("disp", 1)  // TV là màn hình thứ 2 của PC
@@ -241,7 +245,10 @@ class StreamActivity : Activity() {
                 val m = runCatching { JSONObject(text) }.getOrNull() ?: return
                 ui.post { if (s === ws) handle(m) }
             }
-            override fun onMessage(s: WebSocket, bytes: ByteString) { if (s === ws) decoder?.feed(bytes.toByteArray()) }
+            override fun onMessage(s: WebSocket, bytes: ByteString) {
+                if (s !== ws || bytes.size < 2) return
+                if (bytes[0] == Sound.FLAG) sound?.play(bytes.toByteArray()) else decoder?.feed(bytes.toByteArray())
+            }
             override fun onClosing(s: WebSocket, code: Int, reason: String) {
                 s.close(1000, null)
                 ui.post { if (s === ws) ended(code) }
@@ -291,6 +298,7 @@ class StreamActivity : Activity() {
                 m.optString("token").takeIf { it.length == 64 }?.let { prefs.edit().putString("tok:$addr", it).apply() }
                 val hosts = prefs.getString("hosts", "")!!.split("\n").filter { it.isNotEmpty() && it != addr }
                 prefs.edit().putString("hosts", (listOf(addr) + hosts).joinToString("\n")).apply()
+                m.optString("name").takeIf { it.isNotEmpty() }?.let { prefs.edit().putString("name:$addr", it).apply() }  // màn đầu hiện tên thay cho IP
                 pass = ""  // đã có khoá thiết bị: không giữ mật khẩu nữa
                 live = true
                 status.visibility = View.GONE
@@ -319,13 +327,31 @@ class StreamActivity : Activity() {
     private var lastPing = 0L
     private var vsize = 0 to 0
 
+    private fun setSound(on: Boolean) {
+        sound?.release()
+        sound = if (on) Sound() else null
+    }
+
+    /** TV treo dọc: xoay hình mỗi lần 90 độ. Bộ giải mã phải mở lại từ khung khoá mới. */
+    private fun rotate() {
+        val r = (prefs.getInt("rot", 0) + 90) % 360
+        prefs.edit().putInt("rot", r).apply()
+        val size = vsize
+        vsize = 0 to 0
+        fitVideo(size.first, size.second)
+        decoder?.rotation = r
+        decoder?.release()
+        send(JSONObject().put("t", "key"))
+    }
+
     /** Giữ tỉ lệ hình của PC (16:10 trên TV 16:9 thì có viền đen), không kéo méo làm chữ nhoè. */
     private fun fitVideo(w: Int, h: Int) {
         val root = video.parent as View
         if (w <= 0 || h <= 0 || (w to h) == vsize || root.width == 0) return
         vsize = w to h
-        val s = minOf(root.width.toFloat() / w, root.height.toFloat() / h)
-        video.layoutParams = FrameLayout.LayoutParams((w * s).roundToInt(), (h * s).roundToInt(), Gravity.CENTER)
+        val (a, b) = if (prefs.getInt("rot", 0) % 180 == 0) w to h else h to w  // xoay 90/270 độ: hai cạnh đổi chỗ
+        val s = minOf(root.width.toFloat() / a, root.height.toFloat() / b)
+        video.layoutParams = FrameLayout.LayoutParams((a * s).roundToInt(), (b * s).roundToInt(), Gravity.CENTER)
     }
 
     private fun ended(code: Int) {
@@ -504,6 +530,13 @@ class StreamActivity : Activity() {
         val disp2 = prefs.getBoolean("disp2", false)
         val items = listOf<Pair<String, () -> Unit>>(
             "Tay cầm: " + (if (padMouse) "Chuột" else "Xbox (game)") to { setPadMouse(!padMouse) },
+            "Tiếng: " + (if (sound != null) "Bật" else "Tắt") to {
+                val on = sound == null
+                prefs.edit().putBoolean("sound", on).apply()
+                setSound(on)
+                send(JSONObject().put("t", "audio").put("on", if (on) 1 else 0))  // tắt thì PC thôi gửi, đỡ tốn mạng
+            },
+            "Xoay hình: ${prefs.getInt("rot", 0)}°" to { rotate() },
             "Độ phân giải: " + resName(q[0]) to { quality("w", if (q[0] == 0) res[1] else if (q[0] >= 3840) 0 else next(res, q[0])) },
             "Khung hình: " + (if (q[1] < 0) "…" else q[1]) to { quality("fps", next(fps, q[1])) },
             "Bitrate: " + (if (q[2] < 0) "…" else "${q[2]} Mbps") to { quality("mbps", next(mbps, q[2])) },

@@ -243,14 +243,15 @@ class MainActivity : Activity() {
                 android.app.AlertDialog.Builder(this).setTitle("Quên $h?")
                     .setMessage("Lần sau kết nối PC này phải nhập lại tài khoản.")
                     .setPositiveButton("Quên") { _, _ ->
-                        prefs.edit().putString("hosts", hosts.filter { it != h }.joinToString("\n")).remove("tok:$h").remove("pin:$h").apply()
+                        prefs.edit().putString("hosts", hosts.filter { it != h }.joinToString("\n")).remove("tok:$h").remove("pin:$h").remove("name:$h").apply()
                         toast("Đã quên $h")
                         showSaved()
                     }
                     .setNegativeButton("Huỷ", null).show()
                 Unit
             }
-            val c = pcCard(h, "Đang kiểm tra…", grey, { open(h) }, forget)
+            val name = prefs.getString("name:$h", null)
+            val c = pcCard(name ?: h, "Đang kiểm tra…", grey, { open(h) }, forget)
             saved.addView(c)
             Thread {  // mở thử cổng của PC: thông là app trên PC đang chạy
                 val up = Proto.hostPort(h)?.let { (host, port) ->
@@ -258,7 +259,7 @@ class MainActivity : Activity() {
                 } ?: false
                 runOnUiThread {
                     if (round != probeRound) return@runOnUiThread
-                    setStatus(c, if (up) "● Trực tuyến" else "○ Ngoại tuyến", if (up) green else grey)
+                    setStatus(c, (if (up) "● Trực tuyến" else "○ Ngoại tuyến") + (if (name != null) "  ·  $h" else ""), if (up) green else grey)
                     if (up && autoConnect && idx == 0 && prefs.getString("tok:$h", null) != null) {
                         autoConnect = false
                         return@runOnUiThread open(h)

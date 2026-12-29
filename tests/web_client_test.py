@@ -18,6 +18,12 @@ COLORS = {"R": (255, 0, 0), "G": (0, 255, 0), "B": (0, 0, 255), "Y": (255, 255, 
 CORNERS = {0: "RGBY", 1: "BRYG", 2: "YBGR", 3: "GYRB"}  # 4 góc nhìn thấy (trên trái, trên phải, dưới trái, dưới phải) khi xoay
 
 
+def tone(k):
+    """Gói âm thứ k: 10 ms, 48 kHz 2 kênh 16 bit; trái là số đếm, phải là số đếm đảo dấu, để so được từng mẫu."""
+    n = np.arange(k * 480, (k + 1) * 480) % 30000
+    return b"\x04" + np.stack([n, -n], 1).astype("<i2").tobytes()
+
+
 def h264_frame():
     img = np.full((H, W, 3), 128, np.uint8)
     for c, (y, x) in zip("RGBY", ((0, 0), (0, 1), (1, 0), (1, 1))):
@@ -68,8 +74,12 @@ class FakePC:
         await s.send_str(json.dumps({"t": "hello", "name": "PC-THU", "addrs": ["10.9.9.9:8443"], "token": "t" * 64, "keymap": None}))
 
         async def video():
+            k = 0
             while not s.closed:
                 await s.send_bytes(self.frame)
+                for _ in range(5 if a.get("audio") else 0):  # 50 ms hình đi kèm 50 ms tiếng
+                    await s.send_bytes(tone(k))
+                    k += 1
                 await asyncio.sleep(0.05)
 
         self.socks.append(s)  # cho bộ thử tự ngắt từ phía PC
@@ -165,7 +175,7 @@ async def main():
         p for p in ("C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")
         if pathlib.Path(p).exists())
     chrome = subprocess.Popen([exe, "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={tmp / 'profile'}", "--no-first-run",
-                               "--ignore-certificate-errors", "--window-size=1280,800", "about:blank"], stderr=subprocess.DEVNULL)
+                               "--mute-audio", "--ignore-certificate-errors", "--window-size=1280,800", "about:blank"], stderr=subprocess.DEVNULL)
     try:
         port_file = tmp / "profile" / "DevToolsActivePort"
         while not port_file.exists() or not port_file.read_text():
@@ -199,14 +209,28 @@ async def main():
             await check_rotation(p, 1280, 720, lambda: p.click("#bRot"), "máy tính")
             print("máy tính: nút Xoay đúng cả 4 chiều")
 
+            # tiếng: chỉ phát sau lần bấm đầu tiên; các gói nối đuôi nhau, đúng từng mẫu
+            assert pc.auth[-1]["audio"] is True and await p.js("!actx || actx.state==='running'")
+            await p.js("""window.S=[]; const st=AudioBufferSourceNode.prototype.start;
+                AudioBufferSourceNode.prototype.start=function(t){S.push([t,this.buffer.length,this.buffer.getChannelData(0)[0]*32768,this.buffer.getChannelData(1)[479]*32768]);return st.call(this,t)}""")
+            await p.click("#bRot")
+            await p.until("S.length>60", "tiếng phát ra")
+            got = await p.js("setRot(0), S")
+            for x, y in zip(got[2:], got[3:]):  # bỏ hai gói đầu: lúc vừa bật có thể phải đệm lại
+                if abs(y[0] - x[0] - 0.01) < 1e-6:
+                    assert y[2] == (x[2] + 480) % 30000 and y[3] == -((y[2] + 479) % 30000), (x, y)
+            assert sum(abs(y[0] - x[0] - 0.01) < 1e-6 for x, y in zip(got, got[1:])) > 0.9 * len(got), "tiếng bị ngắt quãng"
+            print("máy tính: tiếng nối liền, đúng từng mẫu")
+
             # chất lượng: hiện đúng giá trị lẻ PC đang dùng, đổi là gửi ngay
             pc.take()
             await p.click("#bSet")
             sel = await p.js("[...document.querySelectorAll('#help select')].map(s=>[s.value,s.options.length])")
             assert sel[0] == ["1600", 5] and sel[1] == ["60", 4] and sel[-1] == ["0", 2], sel
-            await p.js("(()=>{const s=document.querySelectorAll('#help select');s[1].value='120';s[1].onchange();s[s.length-1].value='1';s[s.length-1].onchange()})()")
+            await p.js("(()=>{const s=document.querySelectorAll('#help select');s[3].value='0';s[3].onchange();s[1].value='120';s[1].onchange();s[s.length-1].value='1';s[s.length-1].onchange()})()")
             await asyncio.sleep(0.2)
-            assert pc.take() == [{"t": "quality", "fps": 120}, {"t": "quality", "disp": 1}]
+            assert pc.take() == [{"t": "audio", "on": 0}, {"t": "quality", "fps": 120}, {"t": "quality", "disp": 1}]
+            assert await p.js("!sound && store.get('sound')==='0'")
             await p.js("help('')")
             print("máy tính: đổi chất lượng và màn hình đúng")
 

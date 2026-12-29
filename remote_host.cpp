@@ -22,6 +22,8 @@
 #include <codecapi.h>
 #include <strmif.h>
 #include <mmsystem.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
 #include <wincrypt.h>
 #include <ncrypt.h>
 #include <bcrypt.h>
@@ -77,6 +79,7 @@ static bool quality_ok(int grp, int v) {
 }
 static int g_port = 8443;
 static std::atomic<bool> g_hevc{true}, g_remote{false};
+static std::atomic<bool> g_sound{true};  // điều khiển PC khác: phát tiếng của PC đó ra loa máy này
 static std::atomic<int> g_disp{0};  // màn hình phát: 0 chính, 1 màn hình thứ hai...  // mã hoá HEVC; cho vào từ Internet (mở cổng router)
 static std::wstring g_dir;  // thư mục chứa exe
 static CredHandle g_cred, g_ccred;  // TLS: phía máy chủ; phía nối tới PC khác
@@ -775,6 +778,109 @@ struct Player {
         std::lock_guard g(m);
         if (r >= 0) rot = r & 3;
         present(true);
+    }
+};
+
+// ======================= Tiếng =======================
+// PC gửi bản trộn đang phát ra loa (WASAPI loopback): 48 kHz, 2 kênh, 16 bit, không nén. ~1,5 Mbps, trễ thấp nhất và máy nào cũng phát
+// được ngay. Cùng kênh với hình, byte đầu = 4. PC đang im lặng thì không gửi gì.
+// shortcut: không nén; mạng dưới ~5 Mbps thì nên thêm AAC.
+constexpr WAVEFORMATEX PCM{WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0};
+constexpr char SOUND = 4;
+
+static ComPtr<IMMDevice> speaker(std::wstring& id) {  // loa mặc định; id: mã của nó, để biết khi người dùng đổi loa
+    ComPtr<IMMDeviceEnumerator> en;
+    ComPtr<IMMDevice> d;
+    WCHAR* s = nullptr;
+    id.clear();
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) ||
+        FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &d)) || FAILED(d->GetId(&s)))
+        return nullptr;
+    id = s;
+    CoTaskMemFree(s);
+    return d;
+}
+static bool speaker_changed(const std::wstring& id) {
+    std::wstring now;
+    speaker(now);
+    return now != id;
+}
+static ComPtr<IAudioClient> open_speaker(DWORD flags, std::wstring& id) {  // Windows tự đổi sang định dạng PCM ở trên
+    ComPtr<IAudioClient> ac;
+    ComPtr<IMMDevice> d = speaker(id);
+    if (!d || FAILED(d->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)ac.GetAddressOf())) ||
+        FAILED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                              2000000, 0, &PCM, nullptr)))
+        return nullptr;
+    return ac;
+}
+// Lấy tiếng tới khi stop; on: máy điều khiển có đang bật tiếng không. send trả false là mất kết nối.
+static void capture_sound(const std::atomic<bool>& stop, const std::atomic<bool>& on, const std::function<bool(const string&)>& send) {
+    while (!stop) {
+        std::wstring id;
+        ComPtr<IAudioClient> ac;
+        ComPtr<IAudioCaptureClient> cc;
+        if (!on || !(ac = open_speaker(AUDCLNT_STREAMFLAGS_LOOPBACK, id)) || FAILED(ac->GetService(IID_PPV_ARGS(&cc))) || FAILED(ac->Start())) {
+            for (int i = 0; i < 10 && !stop; i++) Sleep(on ? 100 : 20);  // chưa bật tiếng, hoặc PC không có loa nào
+            continue;
+        }
+        size_t quiet = 0;  // số mẫu im lặng liên tiếp
+        auto check = Clock::now();
+        for (string m(1, SOUND); !stop && on;) {
+            UINT32 n = 0;
+            if (FAILED(cc->GetNextPacketSize(&n))) break;  // rút tai nghe: mở lại loa mới
+            if (!n) {
+                if (auto now = Clock::now(); now - check > std::chrono::seconds(1)) {
+                    check = now;
+                    if (speaker_changed(id)) break;
+                }
+                Sleep(4);
+                continue;
+            }
+            BYTE* d;
+            DWORD fl = 0;
+            if (FAILED(cc->GetBuffer(&d, &n, &fl, nullptr, nullptr))) break;
+            auto pcm = (const int16_t*)d;  // Windows đổi định dạng có thêm nhiễu ±1 cả khi không có tiếng gì
+            bool silent = (fl & AUDCLNT_BUFFERFLAGS_SILENT) || std::all_of(pcm, pcm + n * 2, [](int16_t v) { return v >= -1 && v <= 1; });
+            quiet = silent ? quiet + n : 0;
+            if (quiet < 9600) m.append(silent ? string(n * 4, '\0') : string((char*)d, n * 4));  // im quá 0,2 giây thì thôi gửi
+            cc->ReleaseBuffer(n);
+            if (m.size() > 480 * 4) {  // từ 10 ms trở lên thì gửi
+                if (!send(m)) return;
+                m.resize(1);
+            }
+        }
+    }
+}
+// Phát tiếng nhận được. Giữ đệm 40–120 ms: cạn thì chèn 40 ms im lặng cho khỏi rè, dồn nhiều thì bỏ bớt cho tiếng không trễ so với hình.
+struct Speaker {
+    ComPtr<IAudioClient> ac;
+    ComPtr<IAudioRenderClient> rc;
+    std::wstring id;
+    UINT32 cap = 0;
+    ULONGLONG check = 0;
+    void play(const char* pcm, size_t bytes) {
+        UINT32 n = (UINT32)(bytes / 4), pad = 0;
+        ULONGLONG now = GetTickCount64();
+        if (now - check > 1000) {  // mỗi giây: đổi loa, cắm tai nghe thì chuyển theo; chưa mở được thì thử lại
+            check = now;
+            if (rc && speaker_changed(id)) rc.Reset();
+            if (!rc) {
+                ac = open_speaker(0, id);
+                if (!ac || FAILED(ac->GetService(IID_PPV_ARGS(&rc))) || FAILED(ac->GetBufferSize(&cap)) || FAILED(ac->Start())) rc.Reset();
+            }
+        }
+        if (!rc || !n) return;
+        if (FAILED(ac->GetCurrentPadding(&pad))) {  // loa vừa bị rút
+            rc.Reset();
+            return;
+        }
+        UINT32 pre = pad ? 0 : 1920;
+        if (pad > 5760 || pad + pre + n > cap) return;
+        BYTE* d;
+        if (FAILED(rc->GetBuffer(pre + n, &d))) return;
+        memset(d, 0, pre * 4), memcpy(d + pre * 4, pcm, n * 4);
+        rc->ReleaseBuffer(pre + n, 0);
     }
 };
 
@@ -2424,6 +2530,7 @@ struct Session {
     string enc_name, peer = "?";
     int vw = 0, vh = 0, vdisp = 0, vouts = 0;  // cỡ hình đang phát; màn hình thứ mấy trên tổng số
     bool client_hevc = false;  // client báo giải mã được HEVC
+    std::atomic<bool> sound{false};  // client đang bật tiếng
     std::atomic<int> disp{-1}; // màn hình client muốn xem (TV làm màn hình phụ); -1 = theo cài đặt trên PC
     RECT mon{};                // màn hình đang phát trên desktop ảo (info_mu)
     std::atomic<int> fitw{0}, fith{0};  // kích thước màn hình client (TV): phát vừa đúng, không để TV co giãn
@@ -2750,6 +2857,8 @@ struct Session {
         if (jnum(m, "disp", dv) && dv >= 0 && dv < 16) disp = (int)dv;
         double fw, fh;
         if (jnum(m, "fw", fw) && jnum(m, "fh", fh) && fw >= 320 && fh >= 240 && fw <= 7680 && fh <= 4320) fitw = (int)fw, fith = (int)fh;
+        size_t av = jfind(m, "audio");
+        sound = av != string::npos && m.compare(av, 4, "true") == 0;
         size_t mv = jfind(m, "match");
         match = mv != string::npos && m.compare(mv, 4, "true") == 0;
         size_t uv = jfind(m, "udp");
@@ -2812,7 +2921,11 @@ struct Session {
         for (auto& a : client_addrs()) addrs += (addrs.empty() ? "\"" : ",\"") + a + "\"";
         ws_send(t, 1, R"({"t":"hello","name":")" + jesc(pc_name()) + R"(","addrs":[)" + addrs + "]" + (issued.empty() ? "" : R"(,"token":")" + issued + "\"") +
                           R"(,"keymap":)" + (km.empty() ? string("null") : km) + udpj + "}");
-        std::thread vt(&Session::video, this);
+        std::thread vt(&Session::video, this), at([this] {
+            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            capture_sound(stop, sound, [this](const string& p) { return ws_send(t, 2, p); });
+            CoUninitialize();
+        });
         while (ws_read(t, op, m)) {
             string ty;
             if (op != 1 || !jstr(m, "t", ty)) continue;
@@ -2842,6 +2955,9 @@ struct Session {
                     logf("TV có tay cầm nhưng PC chưa cài ViGEmBus (driver tay cầm ảo): tải ở github.com/nefarius/ViGEmBus/releases");
                     ws_send(t, 1, R"({"t":"nopad"})");
                 } else if (first && pad.serial) logf("Đã cắm tay cầm Xbox ảo cho TV");
+            } else if (ty == "audio") {
+                double on;
+                if (jnum(m, "on", on)) sound = on != 0;
             } else if (ty == "games") {
                 ws_send(t, 1, games_json(list_games()));
             } else if (ty == "launch") {
@@ -2864,7 +2980,7 @@ struct Session {
             }
         }
         stop = true;
-        vt.join();
+        vt.join(), at.join();
         std::lock_guard g(g_cmu);
         if (g_current == this) g_current = nullptr;
     }
@@ -3078,7 +3194,7 @@ static bool setup_tls(const std::wstring& cn, bool& created) {
 // Thanh bên chọn trang; thẻ trắng viền mảnh chia hàng; nút viên thuốc (xanh cho việc chính); phân đoạn kiểu Apple.
 // Theo chế độ sáng/tối của Windows (App mode) và tự đổi khi người dùng đổi.
 enum { ID_ACCOUNT = 101, ID_KICK, ID_FORGET, ID_ACC_SAVE, ID_ACC_CANCEL, ID_PAIR, ID_DDNS, ID_SEND, ID_RECVDIR, ID_UPDATE, ID_VNC,
-       ID_ACC_EDIT = 120, ID_PCADD = 130, ID_VROT, ID_VFULL, ID_VGAME, ID_VQUAL, ID_VCLOSE,  // ID_V*: cửa sổ điều khiển PC khác
+       ID_ACC_EDIT = 120, ID_PCADD = 130, ID_VROT, ID_VFULL, ID_VGAME, ID_VQUAL, ID_VCLOSE, ID_VSOUND,  // ID_V*: cửa sổ điều khiển PC khác
        ID_SEG = 200, ID_NAV = 300, ID_PCGO = 400, ID_PCDEL = 420 };  // phân đoạn: ID_SEG + nhóm*10 + vị trí; trang: ID_NAV + trang; PC: + hàng
 static DNS_SERVICE_REGISTER_REQUEST g_reg{};
 
@@ -3370,6 +3486,7 @@ static void load_settings() {
     g_disp = std::clamp((int)GetPrivateProfileIntW(L"stream", L"display", 0, ini.c_str()), 0, 2);
     g_autoupdate = GetPrivateProfileIntW(L"app", L"autoupdate", 1, ini.c_str()) != 0;  // 0: chỉ báo, không tự cài
     g_remote = GetPrivateProfileIntW(L"net", L"remote", 0, ini.c_str()) != 0;
+    g_sound = GetPrivateProfileIntW(L"view", L"sound", 1, ini.c_str()) != 0;
     wchar_t b[300];
     GetPrivateProfileStringW(L"net", L"ddns", L"", b, 300, ini.c_str());
     g_ddns = ddns_norm(utf8(b));
@@ -3389,6 +3506,7 @@ static void save_settings() {
     WritePrivateProfileStringW(L"stream", L"hevc", g_hevc ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"stream", L"display", std::to_wstring(g_disp).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"net", L"remote", g_remote ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"view", L"sound", g_sound ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"vnc", L"addr", wide(g_vnc_addr).c_str(), ini.c_str());
     string vp = dpapi(g_vnc_pass, true);
     WritePrivateProfileStringW(L"vnc", L"pass", wide(hexs((const uint8_t*)vp.data(), vp.size())).c_str(), ini.c_str());
@@ -4575,11 +4693,12 @@ static void unrotate(double& x, double& y, int rot) {
 #define WM_APP_VIEW (WM_APP + 4)  // luồng mạng báo cửa sổ điều khiển PC: wParam là VM_*
 enum { VM_OPEN, VM_LIVE, VM_LOST, VM_END };
 enum { VE_RETRY, VE_FAIL, VE_LOGIN, VE_CERT };  // phiên kết thúc: tự nối lại / báo lỗi / hỏi tài khoản / hỏi tin chứng chỉ mới
-constexpr int VIEW_BAR = 48;
+constexpr int VIEW_BAR = 48, VIEW_MIN = 622;  // thanh công cụ: cao, và rộng tối thiểu để đủ nút
 struct View {
     string pass;  // mật khẩu vừa gõ, xoá khi PC kia đã cấp khoá thiết bị
     Player play;
-    HWND hwnd = nullptr, video = nullptr, b_full = nullptr, b_game = nullptr, info = nullptr;
+    Speaker speaker;  // của luồng mạng
+    HWND hwnd = nullptr, video = nullptr, b_full = nullptr, b_game = nullptr, b_sound = nullptr, info = nullptr;
     std::atomic<bool> stop{false}, live{false};
     std::atomic<int> rot{0};  // số lần xoay 90 độ
     std::atomic<uint64_t> frames{0}, bytes{0};
@@ -4703,7 +4822,7 @@ static int view_session(View& v, std::wstring& why, bool was_live) {
     if (pc.rot & 1) std::swap(fw, fh);
     static const bool hevc = Player::find(true);
     string auth = R"({"token":")" + pc.token + "\"" + (v.pass.empty() ? "" : R"(,"user":")" + jesc(pc.user) + R"(","pass":")" + jesc(v.pass) + "\"") +
-                  R"(,"hevc":)" + (hevc ? "true" : "false") + R"(,"fw":)" + std::to_string(fw) + R"(,"fh":)" + std::to_string(fh) + "}";
+                  R"(,"hevc":)" + (hevc ? "true" : "false") + R"(,"audio":)" + (g_sound ? "true" : "false") + R"(,"fw":)" + std::to_string(fw) + R"(,"fh":)" + std::to_string(fh) + "}";
     if (!ws_send(*t, 1, auth)) return VE_RETRY;
     SecureZeroMemory(auth.data(), auth.size());
 
@@ -4724,6 +4843,15 @@ static int view_session(View& v, std::wstring& why, bool was_live) {
     bool need_key = true;
     double shape = 0;  // tỉ lệ hình đang hiện; 0 = chưa có hình
     for (int64_t n = 0; ws_read(*t, op, m);) {
+        if (op == 2 && m.size() > 1 && m[0] == SOUND) {
+            if (g_test) {  // chạy thử: ghi ra file để so, loa chỉ phát im lặng
+                std::ofstream(std::filesystem::path(g_dir + L"\\sound.raw"), std::ios::binary | std::ios::app).write(&m[1], m.size() - 1);
+                std::fill(m.begin() + 1, m.end(), '\0');
+            }
+            if (g_sound) v.speaker.play(&m[1], m.size() - 1);
+            v.bytes += m.size();
+            continue;
+        }
         if (op == 2 && m.size() > 1) {
             if (need_key && !(m[0] & 1)) continue;
             if (v.play.feed(m.data() + 1, m.size() - 1, m[0] & 2, n++ * 166667)) {
@@ -4887,7 +5015,7 @@ static void view_fit(View& v) {  // cửa sổ thường: ôm vừa hình (lúc 
     GetMonitorInfoW(MonitorFromWindow(v.hwnd, MONITOR_DEFAULTTONEAREST), &mi);
     RECT a = mi.rcWork, cur, rc{};
     double k = std::min({(a.right - a.left) * 0.85 / w, ((a.bottom - a.top) * 0.9 - b) / h, 1.0});
-    rc.right = std::max<LONG>((LONG)(w * k), VS(v, 520)), rc.bottom = (LONG)(h * k) + b;
+    rc.right = std::max<LONG>((LONG)(w * k), VS(v, VIEW_MIN)), rc.bottom = (LONG)(h * k) + b;
     AdjustWindowRectExForDpi(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0, GetDpiForWindow(v.hwnd));
     int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
     GetWindowRect(v.hwnd, &cur);
@@ -5066,7 +5194,7 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SIZE: view_layout(*v); return 0;
     case WM_MOVE: view_clip(*v); return 0;
     case WM_SETFOCUS: SetFocus(v->video); return 0;
-    case WM_GETMINMAXINFO: ((MINMAXINFO*)lp)->ptMinTrackSize = {VS(*v, 520), VS(*v, 240)}; return 0;
+    case WM_GETMINMAXINFO: ((MINMAXINFO*)lp)->ptMinTrackSize = {VS(*v, VIEW_MIN + 16), VS(*v, 240)}; return 0;
     case WM_TIMER: {
         v->say(R"({"t":"ping","c":)" + std::to_string(GetTickCount64()) + "}");
         uint64_t f = v->frames, b = v->bytes;
@@ -5088,6 +5216,13 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_VFULL: view_full(*v, !v->full); break;
         case ID_VGAME: view_game(*v, !v->game); break;
         case ID_VQUAL: if (v->live) view_menu(*v); break;
+        case ID_VSOUND:
+            g_sound = !g_sound;
+            v->say(string(R"({"t":"audio","on":)") + (g_sound ? "1}" : "0}"));  // tắt thì PC kia thôi gửi, đỡ tốn mạng
+            SetWindowTextW(v->b_sound, g_sound ? L"Tiếng: bật" : L"Tiếng: tắt");
+            InvalidateRect(v->b_sound, nullptr, FALSE);
+            save_settings();
+            break;
         case ID_VCLOSE: DestroyWindow(h); return 0;
         }
         if (GetForegroundWindow() == h) SetFocus(v->video);  // bấm nút xong trả bàn phím về cho hình
@@ -5172,8 +5307,9 @@ static void view_open(const Pc& pc, const string& pass) {
     v->b_full = ctl(L"BUTTON", L"Toàn màn hình", BS_OWNERDRAW, 86, 8, 118, 32, ID_VFULL, F_SMALL, R_INK, R_CANVAS, h);
     v->b_game = ctl(L"BUTTON", L"Chuột: thường", BS_OWNERDRAW, 212, 8, 118, 32, ID_VGAME, F_SMALL, R_INK, R_CANVAS, h);
     ctl(L"BUTTON", L"Chất lượng", BS_OWNERDRAW, 338, 8, 100, 32, ID_VQUAL, F_SMALL, R_INK, R_CANVAS, h);
-    ctl(L"BUTTON", L"Ngắt", BS_OWNERDRAW, 446, 8, 62, 32, ID_VCLOSE, F_SMALL, R_INK, R_CANVAS, h);
-    v->info = label(L"", 522, 15, 420, 18, F_CAPTION, R_SLATE, R_CANVAS, SS_LEFT | SS_ENDELLIPSIS, h);
+    v->b_sound = ctl(L"BUTTON", g_sound ? L"Tiếng: bật" : L"Tiếng: tắt", BS_OWNERDRAW, 446, 8, 96, 32, ID_VSOUND, F_SMALL, R_INK, R_CANVAS, h);
+    ctl(L"BUTTON", L"Ngắt", BS_OWNERDRAW, 550, 8, 62, 32, ID_VCLOSE, F_SMALL, R_INK, R_CANVAS, h);
+    v->info = label(L"", 626, 15, 420, 18, F_CAPTION, R_SLATE, R_CANVAS, SS_LEFT | SS_ENDELLIPSIS, h);
     layout();
     apply_theme();
     SetTimer(h, 1, 1000, nullptr);
@@ -6044,6 +6180,46 @@ static int self_test() {
             }
             p.rot = 0;
             printf("giải mã GPU + xoay: 4 chiều đúng màu\n");
+        }
+    }
+    {  // tiếng đi trọn đường: phát ra loa -> lấy lại bằng loopback. Âm 19 kHz cực nhỏ, tai người không nghe thấy
+        std::wstring id;
+        if (!speaker(id)) printf("tiếng: máy này không có loa, bỏ qua\n");
+        else {
+            std::atomic<bool> stop{false}, on{true};
+            string got;
+            std::thread cap([&] {
+                CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                capture_sound(stop, on, [&](const string& m) { return got += m.substr(1), m[0] == SOUND; });
+                CoUninitialize();
+            });
+            Speaker sp;
+            Sleep(150);
+            for (int k = 0; k < 80; k++, Sleep(9)) {
+                int16_t b[960];
+                for (int i = 0; i < 480; i++) b[i * 2] = b[i * 2 + 1] = (int16_t)lround(60 * sin(2 * 3.14159265358979 * 19000 * (k * 480 + i) / 48000));
+                sp.play((const char*)b, sizeof b);
+            }
+            Sleep(300);
+            size_t loud = got.size();
+            for (int k = 0; k < 30; k++, Sleep(9)) sp.play(string(1920, '\0').data(), 1920);  // loa vẫn chạy nhưng không có tiếng: phải thôi gửi
+            stop = true;
+            cap.join();
+            CHECK(got.size() < loud + 9600 * 4);
+            got.resize(loud);
+            auto level = [&](double f) {  // Goertzel trên kênh trái
+                double c = 2 * cos(2 * 3.14159265358979 * f / 48000), a = 0, b = 0;
+                size_t n = got.size() / 4;
+                for (size_t i = 0; i < n; i++) {
+                    double t = ((const int16_t*)got.data())[i * 2] + c * a - b;
+                    b = a, a = t;
+                }
+                return sqrt(std::max(0.0, a * a + b * b - c * a * b)) / (n / 2.0);
+            };
+            CHECK(got.size() > 48000 * 4 / 2);
+            double hit = level(19000), miss = level(17500);
+            printf("tiếng: loa -> loopback %.1f giây, 19 kHz %.1f, nền %.2f\n", got.size() / 192000.0, hit, miss);
+            CHECK(hit > 5 && hit > 10 * miss);
         }
     }
     // Chụp màn hình (chỉ đọc)
