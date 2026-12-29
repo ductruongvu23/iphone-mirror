@@ -25,9 +25,10 @@ def tone(k):
     return b"\x04" + np.stack([n, -n], 1).astype("<i2").tobytes()
 
 
-def h264_frame(order="RGBY"):
-    img = np.full((H, W, 3), 128, np.uint8)
-    for c, (y, x) in zip(order, ((0, 0), (0, 1), (1, 0), (1, 1))):
+def h264_frame(order="RGBY", picture=None):
+    """Một khung hình của PC giả: bốn góc bốn màu theo order, hoặc một ảnh (picture) cho cảnh chụp giới thiệu."""
+    img = np.full((H, W, 3), 128, np.uint8) if picture is None else np.array(picture.convert("RGB").resize((W, H)))
+    for c, (y, x) in zip("" if picture else order, ((0, 0), (0, 1), (1, 0), (1, 1))):
         img[y * (H - 90) : y * (H - 90) + 90, x * (W - 160) : x * (W - 160) + 160] = COLORS[c]
     enc = av.CodecContext.create("libx264", "w")
     enc.width, enc.height, enc.pix_fmt, enc.framerate = W, H, "yuv420p", 30

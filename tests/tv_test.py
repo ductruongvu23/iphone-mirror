@@ -9,7 +9,7 @@ import asyncio, hashlib, html, io, json, math, pathlib, re, ssl, subprocess, sys
 from aiohttp import web
 from PIL import Image, ImageDraw
 
-from web_client_test import COLORS, FakePC
+from web_client_test import COLORS, FakePC, h264_frame
 
 PKG = "vn.vdt.remotedesk.tv"
 PREFS = "shared_prefs/rd.xml"
@@ -194,6 +194,7 @@ async def steps(tv, apk):
     office.take()
 
     # menu trong phiên: game và chất lượng
+    office.frame = h264_frame(picture=Image.open(office.wall))
     await tv.key("BACK")
     await until("hỏi danh sách game", lambda: sent(office, "games"))
     await office.socks[-1].send_str(json.dumps({"t": "games", "list": [
