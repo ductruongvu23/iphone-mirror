@@ -7210,7 +7210,9 @@ static int self_test() {
     }
     // Chụp màn hình (chỉ đọc)
     Capture cap;
-    CHECK(cap.init());
+    bool can = cap.init();
+    if (!can) printf("chụp màn hình: lỗi 0x%08lX, %d màn hình (đang khoá máy, hiện hộp UAC hay tắt màn hình thì không chụp được)\n", (unsigned long)cap.err, cap.outs);
+    CHECK(can);
     int got = 0;
     for (int i = 0; i < 20 && cap.bgra.empty(); i++) got = cap.grab(100);
     CHECK(got >= 0 && !cap.bgra.empty());
