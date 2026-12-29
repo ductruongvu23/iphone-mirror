@@ -2,6 +2,7 @@ package vn.vdt.remotedesk.tv
 
 import android.app.Activity
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.hardware.display.DisplayManager
 import android.hardware.input.InputManager
@@ -17,6 +18,7 @@ import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -57,7 +59,8 @@ class StreamActivity : Activity() {
     private var sound: Sound? = null
     private lateinit var addr: String
     private lateinit var name: String
-    private val pic by lazy { Walls.cached(this, addr) }  // hình nền của PC, TV đã giữ từ lần trước
+    private var pic: Bitmap? = null  // hình nền của PC, TV đã giữ từ lần trước
+    private lateinit var pcScreen: Screen  // PC này trong menu
     private val client by lazy { Net.client(prefs, addr) }
     private var user = ""
     private var pass = ""
@@ -135,7 +138,10 @@ class StreamActivity : Activity() {
             isFocusableInTouchMode = true
             setOnCapturedPointerListener { _, e -> pointer(e) }
         }
-        stage = Stage(this).apply { wall(addr, { Walls.drawable(context, pic, name) }, true) }
+        pic = Walls.cached(this, addr)
+        pcScreen = Screen(this, 317)
+        stage = Stage(this)
+        paint()
         show("Đang kết nối…")
         menuTitle = label("", 34f, bold = true)
         menuInfo = label("", 16f, SLATE)
@@ -263,6 +269,8 @@ class StreamActivity : Activity() {
                 m.optString("name").takeIf { it.isNotEmpty() }?.let { name = it; prefs.edit().putString("name:$addr", it).apply() }  // màn đầu hiện tên thay cho IP
                 pass = ""  // đã có khoá thiết bị: không giữ mật khẩu nữa
                 live = true
+                paint()  // tên PC vừa biết
+                if (pic == null) Thread { Walls.fetch(this, prefs, addr)?.let { p -> ui.post { pic = p; paint() } } }.start()  // lần đầu vào PC này
                 dark = ""
                 stage.visibility = View.GONE
                 if (!libraryShown && lastPad.isEmpty() && InputDevice.getDeviceIds().any { InputDevice.getDevice(it)?.let(::isPad) == true })
@@ -340,6 +348,11 @@ class StreamActivity : Activity() {
         show(msg)
         ws?.close(1000, null)
         ui.postDelayed({ finish() }, 4000)
+    }
+
+    private fun paint() {
+        stage.wall(name to pic, { Walls.drawable(this, pic, name) }, true)
+        pcScreen.show(Walls.drawable(this, pic, name), true)
     }
 
     private fun show(msg: String) {
@@ -553,7 +566,8 @@ class StreamActivity : Activity() {
         val below = settings.focusedChild != null  // danh sách game tới lúc đang ở hàng dưới: để yên
         val add = { v: View -> tiles.addView(v, lp(-2, -2) { rightMargin = dp(8) }) }
         tiles.removeAllViews()
-        add(tile(Screen(this, 317).apply { show(Walls.drawable(context, pic, name), true) }, 317, Screen.tall(317), "Màn hình PC") { hideLibrary() })
+        (pcScreen.parent as? ViewGroup)?.removeView(pcScreen)
+        add(tile(pcScreen, 317, Screen.tall(317), "Màn hình PC") { hideLibrary() })
         for (i in 0 until (list?.length() ?: 0)) {
             val g = list!!.getJSONObject(i)
             val id = g.getString("id")

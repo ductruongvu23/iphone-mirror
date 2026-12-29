@@ -16,6 +16,7 @@ PREFS = "shared_prefs/rd.xml"
 
 
 def picture(w, h, sky, hills):
+    w, h = w * 2, h * 2  # vẽ to gấp đôi rồi thu lại cho mịn
     img = Image.new("RGB", (w, h))
     d = ImageDraw.Draw(img)
     for y in range(h):
@@ -24,7 +25,7 @@ def picture(w, h, sky, hills):
         top = h * (.5 + .16 * i)
         d.polygon([(0, h), *((x, top + h * .09 * math.sin(x / w * (5 + 2 * i) + 2 * i)) for x in range(0, w + 8, 8)), (w, h)], c)
     b = io.BytesIO()
-    img.save(b, "JPEG", quality=90)
+    img.resize((w // 2, h // 2), Image.LANCZOS).save(b, "JPEG", quality=90)
     return b
 
 
@@ -103,6 +104,12 @@ class TV:
         return Image.open(io.BytesIO(png)).convert("RGB")
 
 
+def wall_shown(img):
+    """Hình nền của PC văn phòng (trời xanh) phủ kín màn."""
+    r, g, b = img.getpixel((img.width - 60, img.height // 4))
+    assert b > 90 and b > r, f"hình nền của PC phải phủ kín màn, góc phải là {(r, g, b)}"
+
+
 async def until(what, f, wait=20):
     end = time.monotonic() + wait
     while not (r := f()):
@@ -171,9 +178,10 @@ async def steps(tv, apk):
     await until("phím W", lambda: sent(office, "k", keys="W", d=1) and sent(office, "k", keys="W", d=0))
 
     # PC khoá màn hình: nói lý do thay cho hình đứng im, menu vẫn mở được
+    await until("TV hỏi hình nền ngay trong phiên đầu", lambda: office.asked)
     office.hold, office.dark = True, "PC đang khoá hoặc Windows đang hỏi quyền quản trị. Mở khoá hay trả lời ngay trên PC, hình sẽ tự hiện lại."
     await tv.see("PC văn phòng", "PC đang khoá")
-    await tv.shot("pc_khoa")
+    wall_shown(await tv.shot("pc_khoa"))
     await tv.key("BACK")
     await asyncio.sleep(1)
     await tv.shot("pc_khoa_menu")
@@ -221,9 +229,7 @@ async def steps(tv, apk):
     await tv.see("PC văn phòng", "MAY-CHOI-GAME", "Laptop", "Đang bật. Bấm OK để vào.")
     await until("hỏi hình nền cả hai PC đang bật", lambda: office.asked and plain.asked)
     await asyncio.sleep(1)
-    img = await tv.shot("man_dau")
-    r, g, b = img.getpixel((img.width - 60, img.height // 4))
-    assert b > 90 and b > r, f"hình nền của PC phải phủ kín màn, góc phải là {(r, g, b)}"
+    wall_shown(await tv.shot("man_dau"))
     await tv.key("DPAD_RIGHT")
     await tv.shot("may_khong_co_hinh")
     await tv.key("DPAD_RIGHT")
@@ -235,7 +241,11 @@ async def steps(tv, apk):
     await tv.key("BACK", "DPAD_RIGHT", "DPAD_RIGHT", "DPAD_CENTER")
     await tv.see("TV làm màn hình thứ 2 của PC", "Tự mở khi bật tay cầm", "Kiểm tra cập nhật")
     await tv.key("DPAD_CENTER")
-    await tv.shot("cai_dat")
+    img = await tv.shot("cai_dat")
+    x = (await tv.adb("exec-out", "uiautomator", "dump", "/dev/tty")).decode("utf-8", "replace")
+    l, t, r, b = map(int, re.search(r' focused="true"[^>]* bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', x).groups())
+    ring = [img.getpixel(p) for p in ((l + 2, (t + b) // 2), (r - 3, (t + b) // 2), ((l + r) // 2, t + 2), ((l + r) // 2, b - 3))]
+    assert all(min(c) > 230 for c in ring), f"khung chọn phải đủ bốn cạnh, đang là {ring}"
     await tv.key("BACK")
 
     # mở bằng tay cầm: vào thẳng PC gần nhất, bằng khoá thiết bị

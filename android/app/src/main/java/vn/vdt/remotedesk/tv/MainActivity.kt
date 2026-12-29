@@ -312,6 +312,7 @@ class MainActivity : Activity() {
             addView(LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(32), dp(36), dp(32), dp(28))
+                clipToPadding = false  // hàng cài đặt rộng hơn chữ 14 dp mỗi bên: khung chọn không bị cụt
                 addView(this@MainActivity.label(title, 26f, bold = true))
                 addView(this@MainActivity.label(note, 15f, SLATE), lp(-1, -2) { topMargin = dp(6); bottomMargin = dp(12) })
                 fill(d)
