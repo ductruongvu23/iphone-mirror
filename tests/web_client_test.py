@@ -130,7 +130,7 @@ class Page:
                 return m["result"]
 
     async def js(self, code):
-        r = await self.cmd("Runtime.evaluate", expression=code, awaitPromise=True, returnByValue=True, userGesture=True)
+        r = await self.cmd("Runtime.evaluate", expression=code, awaitPromise=True, returnByValue=True)
         assert "exceptionDetails" not in r, (code, r["exceptionDetails"])
         return r["result"].get("value")
 

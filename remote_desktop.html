@@ -382,9 +382,9 @@ if (matchMedia('(hover: hover) and (pointer: fine)').matches) {  // có chuột 
   $('#bar').appendChild(bFull);
   const locked = () => document.pointerLockElement === touch, MOUSE = ['LMB', 'MMB', 'RMB', 'X1MB', 'X2MB'];
   const grab = async () => {
+    touch.requestPointerLock()?.catch(() => {});  // xin trước: requestFullscreen dùng mất cú bấm, xin sau thì bị từ chối
     try { if (!document.fullscreenElement) await document.documentElement.requestFullscreen(); } catch {}
     try { await navigator.keyboard?.lock(); } catch {}  // toàn màn hình thì Win, Alt+Tab, Esc cũng gửi sang PC kia
-    touch.requestPointerLock();
   };
   touch.addEventListener('mousedown', e => {
     if (!locked()) return grab();

@@ -187,7 +187,7 @@ final class FrameAssembler {
         let per = UDPVideo.kmax * UDPVideo.shard
         guard nb > 0, bi < nb, k > 0, k <= UDPVideo.kmax, i < k + m, len > bi * per, len <= nb * per else { return }
         if next == nil { next = f }
-        guard let n = next, f >= n else { return }  // khung đã giao hoặc đã bỏ
+        guard let n = next, f >= n, f - n < 10_000 else { return }  // khung đã giao hoặc đã bỏ; số khung vô lý thì flush lặp mãi
         var p = frames[f] ?? Pending(len: len, count: nb)
         var blk = p.blocks[bi] ?? Block(k: k, m: m)
         guard p.len == len, p.count == nb, p.whole == nil, blk.data == nil, blk.k == k, blk.m == m else { return }

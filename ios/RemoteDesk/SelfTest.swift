@@ -315,6 +315,7 @@ enum SelfTest {
         feed([shards(2, p1)[1]], 0.01)  // khung 2 chỉ còn mảnh dư (K = 1): vẫn đủ
         feed(shards(4, p1), 0.2)        // khung 3 mất hẳn; khung 4 chờ
         feed(shards(5, p1), 0.35)       // quá 80 ms: khung 3 coi như mất, xin khung khoá, bỏ khung 4, 5
+        feed(shards(4_000_000_000, p1), 0.4)  // số khung vô lý: bỏ qua
         feed(shards(6, key6), 0.4)
         check(got == [key1, p1, key6] && asked == 1 && fa.lost == 1 && fa.fixed == 2, "UDP: dựng khung, mất khung thì chờ khung khoá")
         print("self-test: xong đường hình UDP")

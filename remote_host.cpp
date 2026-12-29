@@ -2448,7 +2448,7 @@ struct FrameAssembler {
         size_t part = std::min(per, len - off);
         if (k != (int)((part + udp::SHARD - 1) / udp::SHARD)) return;
         if (!started) started = true, next = newest = f, asked = now;
-        if (f < next) return;  // khung đã giao hoặc đã bỏ
+        if (f < next || f - next > 10000) return;  // khung đã giao hoặc đã bỏ; số khung vô lý thì flush lặp mãi
         Frame& fr = frames[f];
         if (fr.b.empty()) fr.len = len, fr.b.resize(nb);
         if (fr.len != len || (int)fr.b.size() != nb || fr.b[bi].done) return;
@@ -5197,7 +5197,7 @@ static int view_session(View& v, std::wstring& why, bool was_live) {
     auto video = [&](const string& f, bool udp) {  // false: không giải mã nổi nữa
         std::lock_guard g(fm);
         ULONGLONG now = GetTickCount64();
-        if (!udp && uv && now - uv->seen < 300) return true;  // khung cũ còn kẹt trong TCP từ trước khi PC chuyển sang UDP
+        if (!udp && uv && now < uv->seen + 300) return true;  // khung cũ còn kẹt trong TCP từ trước khi PC chuyển sang UDP
         if (udp != v.udp) v.udp = udp, need_key = true;
         if (need_key && !(f[0] & 1)) {
             if (now - asked > 500) asked = now, v.say(R"({"t":"key"})");
@@ -6597,7 +6597,10 @@ static int self_test() {
             for (auto& x : sh) x[at] ^= 0xFF, as.add(x, 1720);
         }
         as.add({1, 2, 3}, 1720);
-        CHECK(got.size() == 4);
+        uint32_t newest = as.newest;
+        udp_shards(4000000000u, f2, sh);
+        as.add(sh[0], 1720);
+        CHECK(got.size() == 4 && as.newest == newest);
     }
     // Điều khiển PC khác: tên phím đi rồi về phải ra đúng phím cũ, xoay toạ độ, địa chỉ, danh sách PC đã lưu, hàng đợi gửi
     for (UINT vk : {8u, 9u, 13u, 27u, 32u, 37u, 46u, 91u, 160u, 163u, 164u, 186u, 222u, 65u, 90u, 48u, 57u, 112u, 135u, 96u, 107u, 111u, 144u, 145u}) {
