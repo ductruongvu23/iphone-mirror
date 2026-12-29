@@ -6081,8 +6081,8 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             std::wstring who = v->who();
             DestroyWindow(h);
             if (lp == VE_LOGIN) pc_connect(pc, L"Sai tên hoặc mật khẩu, hoặc PC kia đã đổi tài khoản.");
-            else if (MessageBoxW(g_hwnd, (L"Chứng chỉ của " + who + L" khác lần trước. Thường do cài lại Remote Desk trên PC đó.\n\nChỉ đồng ý nếu đúng là bạn "
-                                          L"vừa cài lại; nếu không, có thể có máy giả mạo để lấy mật khẩu.\n\nTin chứng chỉ mới và đăng nhập lại?").c_str(),
+            else if (MessageBoxW(g_hwnd, (L"Chứng chỉ của " + who + L" khác lần trước. Thường do PC đó chuyển sang mạng khác hoặc mới cài lại Windows.\n\n"
+                                          L"Chỉ đồng ý nếu đúng là PC của bạn; nếu không, có thể có máy giả mạo để lấy mật khẩu.\n\nTin chứng chỉ mới và đăng nhập lại?").c_str(),
                                  L"Chứng chỉ đã đổi", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES)
                 pc.cert.clear(), pc.token.clear(), pc_connect(pc);
         }

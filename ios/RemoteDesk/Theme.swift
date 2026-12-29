@@ -62,6 +62,11 @@ extension View {
         if #available(iOS 16, *) { persistentSystemOverlays(.hidden).defersSystemGestures(on: .all) } else { self }
     }
 
+    /// Form trong tấm thấp (màn ngang): bỏ khoảng trống dưới thanh tiêu đề (iOS 17+).
+    @ViewBuilder func tightTop() -> some View {
+        if #available(iOS 17, *) { contentMargins(.top, 8, for: .scrollContent) } else { self }
+    }
+
     /// Lớp nổi trên hình: kính lỏng trên iOS 26, lớp mờ trên bản cũ. Luôn tối: hình game phía sau thường tối,
     /// chữ trắng trên kính tối đọc rõ hơn ở cả chế độ sáng.
     @ViewBuilder func glass<S: Shape>(_ shape: S, interactive: Bool = false) -> some View {

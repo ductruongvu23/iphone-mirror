@@ -380,7 +380,7 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
         connect()
     }
 
-    /// Người dùng đồng ý tin chứng chỉ mới của PC (PC đổi IP thì tự tạo chứng chỉ khác).
+    /// Người dùng đồng ý tin chứng chỉ mới của PC (PC sang mạng khác thì tự tạo chứng chỉ khác).
     func trustNewCert() {
         lock.locked { trustNext = true }
         connect()

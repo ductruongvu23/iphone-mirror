@@ -568,7 +568,7 @@ struct StreamView: View {
             Button("Tin chứng chỉ mới") { session.trustNewCert() }
             Button("Đóng", role: .cancel, action: close)
         } message: {
-            Text("Thường do PC đổi địa chỉ IP. Chỉ tin nếu bạn chắc đây đúng là PC của mình.")
+            Text("Thường do PC chuyển sang mạng khác hoặc mới cài lại Windows. Chỉ tin nếu đúng là PC của bạn; nếu không, có thể có máy giả mạo để lấy mật khẩu.")
         }
         .onAppear {
             user = session.host.user ?? ""
@@ -1095,6 +1095,7 @@ struct KeyEditor: View {
                     }
                 }
             }
+            .tightTop()
             .navigationTitle("Sửa nút")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1190,6 +1191,8 @@ struct SidePanel<Content: View>: View {
                 content
                     .frame(width: min(400, max(320, g.size.width * 0.46)))
                     .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                    // bản tối: tấm nền đen đè lên dải đen cạnh hình, không có viền thì mất mép
+                    .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(.white.opacity(0.18)))
                     .padding(.vertical, 8)
                 if !trailing { Spacer(minLength: 0) }
             }

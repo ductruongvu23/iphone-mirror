@@ -245,12 +245,12 @@ class StreamActivity : Activity() {
         })
     }
 
-    /** PC đổi chứng chỉ (thường do cài lại Remote Desk trên PC): hỏi tin chứng chỉ mới hay quay lại. */
+    /** PC đổi chứng chỉ (thường do PC sang mạng khác, cài lại Windows): hỏi tin chứng chỉ mới hay quay lại. */
     private fun certChanged() {
         live = false
         android.app.AlertDialog.Builder(this)
             .setTitle("Chứng chỉ của PC đã đổi")
-            .setMessage("Thường do cài lại Remote Desk trên PC. Chỉ tin nếu đúng là PC của bạn và bạn vừa cài lại; nếu không, có thể có máy giả mạo PC.")
+            .setMessage("Thường do PC chuyển sang mạng khác hoặc mới cài lại Windows. Chỉ tin nếu đúng là PC của bạn; nếu không, có thể có máy giả mạo để lấy mật khẩu.")
             .setPositiveButton("Tin chứng chỉ mới") { _, _ ->
                 prefs.edit().remove("pin:$addr").apply()
                 connect()
