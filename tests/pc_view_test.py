@@ -1,0 +1,266 @@
+"""Thử cửa sổ "Điều khiển PC khác" của remote_host.exe với PC giả của web_client_test.py.
+
+App chạy với --test: chỉ nghe 127.0.0.1, không quảng bá, cửa sổ nằm ngoài màn hình và không giành focus. Chuột phím giả bằng
+PostMessage thẳng vào cửa sổ đó, không đụng chuột phím thật.
+Chạy: bash build_host.sh && python tests/pc_view_test.py [--shots thư_mục]
+"""
+import asyncio, ctypes, ctypes.wintypes as wt, pathlib, shutil, subprocess, sys, tempfile, time
+
+import numpy as np
+from web_client_test import COLORS, CORNERS, ROOT, FakePC, corner_xy
+
+u, g = ctypes.windll.user32, ctypes.windll.gdi32
+u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+for f in (g.CreateCompatibleBitmap, g.CreateCompatibleDC, g.SelectObject, u.GetDC):
+    f.restype = ctypes.c_void_p
+u.PostMessageW.argtypes = u.SendMessageW.argtypes = (wt.HWND, wt.UINT, ctypes.c_size_t, ctypes.c_ssize_t)
+WM_COMMAND, WM_SETTEXT, WM_CLOSE, WM_KILLFOCUS = 0x111, 0x0C, 0x10, 0x08
+ID_SAVE, ID_PCADD, ID_VROT, ID_VFULL, ID_VGAME, ID_VCLOSE, ID_NAV, ID_PCGO = 104, 130, 131, 132, 133, 135, 300, 400
+
+
+def windows(pid, cls, parent=None):
+    out = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+    def cb(h, _):
+        p, name = wt.DWORD(), ctypes.create_unicode_buffer(64)
+        u.GetWindowThreadProcessId(h, ctypes.byref(p))
+        u.GetClassNameW(h, name, 64)
+        if p.value == pid and name.value == cls:
+            out.append(h)
+        return True
+
+    u.EnumChildWindows(parent, cb, 0) if parent else u.EnumWindows(cb, 0)
+    return out
+
+
+def text(h):
+    b = ctypes.create_unicode_buffer(300)
+    u.SendMessageW(h, 0x0D, 300, ctypes.addressof(b))
+    return b.value
+
+
+def size(h):
+    r = wt.RECT()
+    u.GetClientRect(h, ctypes.byref(r))
+    return r.right, r.bottom
+
+
+def shot(h, whole=False):
+    """Hình của một cửa sổ (kể cả nội dung vẽ bằng GPU), không cần cửa sổ hiện trên màn."""
+    r = wt.RECT()
+    (u.GetWindowRect if whole else u.GetClientRect)(h, ctypes.byref(r))
+    w, hh = r.right - r.left, r.bottom - r.top
+    dc = u.GetDC(None)
+    m = g.CreateCompatibleDC(ctypes.c_void_p(dc))
+    bmp = g.CreateCompatibleBitmap(ctypes.c_void_p(dc), w, hh)
+    old = g.SelectObject(ctypes.c_void_p(m), ctypes.c_void_p(bmp))
+    u.PrintWindow(h, ctypes.c_void_p(m), 2 | (0 if whole else 1))
+    head = np.zeros(40, np.uint8)
+    head[:4].view("<u4")[0], head[4:12].view("<i4")[:] = 40, (w, -hh)
+    head[12:16].view("<u2")[:] = (1, 32)
+    a = np.zeros((hh, w, 4), np.uint8)
+    g.GetDIBits(ctypes.c_void_p(m), ctypes.c_void_p(bmp), 0, hh, a.ctypes.data_as(ctypes.c_void_p), head.ctypes.data_as(ctypes.c_void_p), 0)
+    g.SelectObject(ctypes.c_void_p(m), ctypes.c_void_p(old))
+    g.DeleteObject(ctypes.c_void_p(bmp)), g.DeleteDC(ctypes.c_void_p(m)), u.ReleaseDC(None, ctypes.c_void_p(dc))
+    return a[:, :, 2::-1].astype(int)
+
+
+async def until(f, what, secs=8):
+    end = time.time() + secs
+    while time.time() < end:
+        if r := f():
+            return r
+        await asyncio.sleep(0.03)
+    raise AssertionError("chờ mãi không thấy: " + what)
+
+
+class App:
+    def __init__(self, data, port):
+        self.data = data
+        # có sẵn tài khoản để app không mở hộp "Tạo tài khoản" lúc khởi động
+        (data / "remote_account.txt").write_text("demo\n" + "0" * 32 + "\n600000\n" + "0" * 64 + "\n")
+        self.log = open(data / "log.txt", "wb")
+        self.p = subprocess.Popen([ROOT / "remote_host.exe", "--test", "--data", str(data), "--port", str(port), "--theme", "light"], stdout=self.log)
+
+    async def start(self):
+        self.main = (await until(lambda: windows(self.p.pid, "RemoteDeskHost"), "cửa sổ chính"))[0]
+        await until(lambda: u.IsWindowVisible(self.main), "cửa sổ chính hiện ra")
+        return self
+
+    def cmd(self, h, i):
+        u.PostMessageW(h, WM_COMMAND, i, 0)
+
+    def view(self):
+        return next(iter(windows(self.p.pid, "RemoteDeskView")), None)
+
+    def video(self):
+        v = self.view()
+        return v and next((h for h in windows(self.p.pid, "RemoteDeskVideo", v) if u.IsWindowVisible(h)), None)
+
+    def dialog(self):
+        return next(iter(windows(self.p.pid, "RemoteDeskAccount")), None)
+
+    async def login(self, addr, user, pw):
+        d = await until(self.dialog, "hộp đăng nhập")
+        e = await until(lambda: (x := windows(self.p.pid, "Edit", d)) and len(x) == 3 and x, "ô nhập")
+        for h, t in zip(e, (addr, user, pw)):
+            b = ctypes.create_unicode_buffer(t)
+            u.SendMessageW(h, WM_SETTEXT, 0, ctypes.addressof(b))
+        self.cmd(d, ID_SAVE)
+        await until(lambda: self.dialog() != d, "hộp đăng nhập đóng")
+
+    def mouse(self, msg, x, y, wp=0):
+        u.PostMessageW(self.video(), msg, wp, int(y) << 16 | int(x) & 0xFFFF)
+
+    def key(self, vk, down, ext=False):
+        scan = u.MapVirtualKeyW(vk, 0)
+        u.PostMessageW(self.video(), 0x100 if down else 0x101, vk, 1 | scan << 16 | (1 << 24 if ext else 0) | (0 if down else 3 << 30))
+
+
+async def main(shots=None):
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="rdview"))
+    pc = FakePC()
+    await pc.start(tmp)
+    app = App(tmp, 18461)
+    stolen = []  # app chạy thử không được giành focus của người đang dùng máy, dù chỉ một lúc
+
+    async def guard():
+        while True:
+            pid, h = wt.DWORD(), u.GetForegroundWindow()
+            u.GetWindowThreadProcessId(h, ctypes.byref(pid))
+            if pid.value == app.p.pid:
+                stolen.append((round(time.time() - t0, 2), text(h)))
+            await asyncio.sleep(0.01)
+
+    t0, watch = time.time(), asyncio.create_task(guard())
+
+    def save(name, h):
+        if shots:
+            from PIL import Image
+            Image.fromarray(shot(h, True).astype(np.uint8)).save(pathlib.Path(shots) / (name + ".png"))
+
+    async def drain():
+        await asyncio.sleep(0.15)
+        return pc.take()
+
+    try:
+        await app.start()
+        addr = f"127.0.0.1:{pc.port}"
+        app.cmd(app.main, ID_NAV + 1)
+        await asyncio.sleep(0.6)
+        save("pc_empty", app.main)
+        # đăng nhập: địa chỉ sai, mật khẩu sai, rồi đúng
+        app.cmd(app.main, ID_PCADD)
+        d = await until(app.dialog, "hộp đăng nhập")
+        save("pc_login", d)
+        app.cmd(d, ID_SAVE)
+        await until(lambda: any("Nhập địa chỉ" in text(h) for h in windows(app.p.pid, "Static", d)), "báo thiếu địa chỉ")
+        await app.login(addr, "demo", "sai")
+        d = await until(app.dialog, "hộp đăng nhập mở lại khi sai mật khẩu")
+        assert any("Sai tên hoặc mật khẩu" in text(h) for h in windows(app.p.pid, "Static", d))
+        assert app.view() is None and pc.auth[-1]["pass"] == "sai" and pc.auth[-1]["token"] == ""
+        await app.login(addr, "demo", "matkhau12")
+        video = await until(app.video, "hình của PC kia")
+        a = pc.auth[-1]
+        assert a["user"] == "demo" and a["pass"] == "matkhau12" and a["fw"] >= 640, a
+        await until(lambda: "PC-THU" in text(app.view()), "tiêu đề có tên PC kia")
+        print("đăng nhập: báo lỗi đúng, vào được, hiện tên PC kia")
+
+        # xoay bằng nút: 4 góc đúng màu; chuột tới góc nào thì PC kia nhận đúng góc đó
+        for rot in (0, 1, 2, 3):
+            await asyncio.sleep(0.25)
+            w, h = size(video)
+            img = shot(video)
+            pc.take()
+            for c, (x, y) in {"R": (0, 0), "G": (1, 0), "B": (0, 1), "Y": (1, 1)}.items():
+                cx, cy = corner_xy(w, h, rot, c)
+                assert abs(img[int(cy), int(cx)] - COLORS[c]).max() < 60, f"xoay {rot * 90} độ: góc {c} ra màu {img[int(cy), int(cx)]} ({w}x{h})"
+                app.mouse(0x200, cx, cy)
+                m = await drain()
+                assert len(m) == 1 and m[0]["t"] == "m" and abs(m[0]["x"] - x) < 0.07 and abs(m[0]["y"] - y) < 0.07, (rot, c, m)
+            assert (w > h) == (rot % 2 == 0) or w == size(app.view())[0], "cửa sổ phải đổi dáng theo chiều xoay"
+            save(f"view_{rot * 90}", app.view())
+            app.cmd(app.view(), ID_VROT)
+        print("xoay: hình và chuột đúng cả 4 chiều")
+
+        # nút chuột, cuộn, phím; phím tắt không lọt sang PC kia; mất focus thì thả phím đang giữ
+        await drain()
+        w, h = size(video)
+        for msg, wp in ((0x201, 1), (0x202, 0), (0x204, 2), (0x205, 0), (0x20B, 1 << 16), (0x20C, 1 << 16)):
+            app.mouse(msg, w // 2, h // 2, wp)
+        u.PostMessageW(video, 0x20A, 120 << 16, 0)
+        app.key(0x57, True), app.key(0x57, True), app.key(0x57, False), app.key(0x11, True, ext=True), app.key(0x11, False, ext=True), app.key(0x90, True)
+        app.key(0x90, False)
+        k = [(m.get("keys") or m["dy"], m.get("d")) for m in await drain() if m["t"] != "m"]
+        assert k == [("LMB", 1), ("LMB", 0), ("RMB", 1), ("RMB", 0), ("X1MB", 1), ("X1MB", 0), (120, None),
+                     ("W", 1), ("W", 1), ("W", 0), ("RCTRL", 1), ("RCTRL", 0), ("VK144", 1), ("VK144", 0)], k
+        for vk in (0x11, 0x12, 0x10, 0x52):
+            app.key(vk, True)
+        app.key(0x52, False)
+        assert [m["keys"] for m in await drain() if m["t"] == "k"] == ["LCTRL", "LALT", "LSHIFT"], "phím R của phím tắt không được gửi"
+        u.PostMessageW(video, WM_KILLFOCUS, 0, 0)
+        assert [(m["keys"], m["d"]) for m in await drain() if m["t"] == "k"] == [("LCTRL", 0), ("LALT", 0), ("LSHIFT", 0)]
+        img, (w, h) = shot(video), size(video)
+        x, y = corner_xy(w, h, 1, "R")
+        assert abs(img[int(y), int(x)] - COLORS["R"]).max() < 60, "Ctrl+Alt+Shift+R phải xoay 90 độ"
+        print("chuột, phím, phím tắt: đúng")
+
+        # toàn màn hình: thanh công cụ ẩn, chạm mép trên thì hiện, rời ra thì ẩn
+        app.cmd(app.view(), ID_VFULL)
+        await asyncio.sleep(0.3)
+        assert size(video) == size(app.view()), "hình phải phủ cả màn"
+        bar = lambda: any(u.IsWindowVisible(b) for b in windows(app.p.pid, "Button", app.view()))
+        assert not bar()
+        app.mouse(0x200, 300, 0)
+        await until(bar, "thanh công cụ khi chạm mép trên")
+        app.mouse(0x200, 300, 200)
+        await until(lambda: not bar(), "thanh công cụ ẩn lại")
+        app.cmd(app.view(), ID_VFULL)
+        await asyncio.sleep(0.3)
+        assert bar() and size(video)[1] < size(app.view())[1]
+        print("toàn màn hình: đúng")
+
+        # rớt mạng thì tự nối lại bằng khoá thiết bị; PC kia ngắt thì dừng và báo
+        n = len(pc.auth)
+        await pc.socks[-1].close()
+        await until(lambda: not app.video(), "báo mất kết nối")
+        video = await until(app.video, "tự nối lại")
+        assert len(pc.auth) == n + 1 and pc.auth[-1]["token"] == "t" * 64 and "pass" not in pc.auth[-1]
+        ini = (tmp / "remote_settings.ini").read_text("utf-8", "replace")
+        assert "name=PC-THU" in ini and "rot=1" in ini and "ttttt" not in ini and "matkhau12" not in ini, ini
+        await pc.socks[-1].close(code=4001)
+        await until(lambda: not app.video(), "dừng khi PC kia ngắt")
+        await asyncio.sleep(2.5)
+        assert len(pc.auth) == n + 1 and app.view(), "PC kia đã ngắt thì không tự nối lại"
+        save("view_kicked", app.view())
+        app.cmd(app.view(), ID_VCLOSE)
+        await until(lambda: not app.view(), "đóng cửa sổ")
+        await asyncio.sleep(1.2)
+        save("pc_saved", app.main)
+        app.cmd(app.main, ID_PCGO)  # lần sau: bấm Kết nối là vào thẳng, vẫn xoay như cũ
+        video = await until(app.video, "vào thẳng bằng khoá đã lưu")
+        await asyncio.sleep(0.3)
+        img, (w, h) = shot(video), size(video)
+        x, y = corner_xy(w, h, 1, "R")
+        assert not app.dialog() and abs(img[int(y), int(x)] - COLORS["R"]).max() < 60, "phải nhớ góc xoay"
+        print("tự nối lại, nhớ máy, nhớ góc xoay, không lưu mật khẩu: đúng")
+        assert not stolen, f"chạy thử không được giành focus: {stolen[:3]}"
+        u.PostMessageW(app.main, WM_CLOSE, 0, 0)
+        assert app.p.wait(5) == 0
+    except BaseException:
+        app.log.flush()
+        print((tmp / "log.txt").read_text("utf-8", "replace")[-1500:])
+        raise
+    finally:
+        watch.cancel()
+        app.p.kill()
+        await pc.runner.cleanup()
+        app.log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("pc_view_test OK")
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    asyncio.run(asyncio.wait_for(main(sys.argv[2] if sys.argv[1:2] == ["--shots"] else None), 75))

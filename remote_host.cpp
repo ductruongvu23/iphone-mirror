@@ -1,9 +1,11 @@
 // remote_host.cpp: remote desktop kiểu Moonlight/Sunshine cho Windows, C++ thuần Win32, không thư viện ngoài.
 //   Chụp: DXGI Desktop Duplication (màn hình chính) -> NV12 -> Media Foundation H.264 (NVENC/QSV, thiếu thì CPU)
 //   Mạng: HTTPS + WebSocket qua Schannel, quảng bá mDNS _remotedesk._tcp. Điều khiển: SendInput. Cửa sổ kiểu Apple, sáng/tối theo Windows. Đăng nhập bằng tài khoản do PC quản lý.
-//   Client: app iPhone (ios/) hoặc Safari mở https://<IP PC>:8443 (remote_desktop.html). Keymap lưu ở remote_keymap.json.
+//   Client: app iPhone (ios/), Android TV (android/), trình duyệt mở https://<IP PC>:8443 (remote_desktop.html), và chính app này
+//   trên máy khác (trang Điều khiển PC khác: giải mã và xoay bằng GPU). Keymap lưu ở remote_keymap.json.
 //
-// Build: bash build_host.sh       Chạy: remote_host.exe [--port 8443] [--theme light|dark] | --self-test
+// Build: bash build_host.sh       Chạy: remote_host.exe [--port 8443] [--theme light|dark] [--data thư_mục] | --self-test
+// Thử:   remote_host.exe --self-test; python tests/pc_view_test.py; python tests/web_client_test.py
 #define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
 #define SECURITY_WIN32
@@ -11,6 +13,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d10.h>  // ID3D10Multithread
 #include <dxgi1_2.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -76,9 +79,11 @@ static int g_port = 8443;
 static std::atomic<bool> g_hevc{true}, g_remote{false};
 static std::atomic<int> g_disp{0};  // màn hình phát: 0 chính, 1 màn hình thứ hai...  // mã hoá HEVC; cho vào từ Internet (mở cổng router)
 static std::wstring g_dir;  // thư mục chứa exe
-static CredHandle g_cred;
+static CredHandle g_cred, g_ccred;  // TLS: phía máy chủ; phía nối tới PC khác
 static PCCERT_CONTEXT g_cert;
 static HWND g_hwnd;  // cửa sổ chính (null khi self-test)
+// --test (bộ thử tự động): chỉ nghe 127.0.0.1, không quảng bá, không dò mạng, cửa sổ nằm ngoài màn hình và không giành focus.
+static bool g_test;
 static std::mutex g_logmu;
 static std::vector<string> g_logq;
 #define WM_APP_LOG (WM_APP + 1)
@@ -106,6 +111,12 @@ static string utf8(const std::wstring& w) {
     WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), (int)s.size(), nullptr, nullptr);
     s.pop_back();
     return s;
+}
+
+static string pc_name() {
+    wchar_t c[MAX_COMPUTERNAME_LENGTH + 1];
+    DWORD n = ARRAYSIZE(c);
+    return GetComputerNameW(c, &n) ? utf8(c) : "PC";
 }
 
 // ======================= H.264 / HEVC Annex B =======================
@@ -573,6 +584,200 @@ struct Encoder {
     }
 };
 
+// ======================= Giải mã và vẽ bằng GPU (cửa sổ Điều khiển PC khác) =======================
+// Media Foundation giải mã ra texture D3D11, video processor đổi màu, co giãn và xoay thẳng ra cửa sổ, không qua CPU.
+// Đo ở 1080p: ~0,5 ms mỗi khung, vào khung nào ra khung đó.
+struct Player {
+    std::mutex m;  // luồng mạng giải mã; luồng giao diện vẽ lại khi đổi cỡ cửa sổ hoặc xoay
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<ID3D11VideoDevice> vdev;
+    ComPtr<ID3D11VideoContext> vctx;
+    ComPtr<IMFDXGIDeviceManager> mgr;
+    ComPtr<IMFTransform> mft;
+    ComPtr<IMFSample> last;  // khung mới nhất, giữ lại để vẽ lại
+    ComPtr<ID3D11VideoProcessorEnumerator> vpe;
+    ComPtr<ID3D11VideoProcessor> vp;
+    ComPtr<IDXGISwapChain1> sc;
+    HWND hwnd = nullptr;
+    int w = 0, h = 0, vpw = 0, vph = 0, scw = 0, sch = 0, rot = 0;  // w, h: cỡ bề mặt giải mã; rot: số lần xoay 90 độ
+    RECT crop{};                                                    // phần có hình (1080p được mã hoá thành 1088 hàng)
+    bool hevc = false;
+
+    static bool find(bool hevc, ComPtr<IMFTransform>* out = nullptr) {  // HEVC cần gói "HEVC Video Extensions", nhiều máy không có
+        MFT_REGISTER_TYPE_INFO in{MFMediaType_Video, hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264};
+        IMFActivate** a = nullptr;
+        UINT32 n = 0;
+        MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, &in, nullptr, &a, &n);
+        for (UINT32 i = 0; i < n; i++) {
+            if (out && !*out) a[i]->ActivateObject(IID_PPV_ARGS(out->GetAddressOf()));
+            a[i]->Release();
+        }
+        CoTaskMemFree(a);
+        return n > 0;
+    }
+    bool open(HWND target) {
+        std::lock_guard g(m);
+        hwnd = target, last.Reset(), mft.Reset(), vp.Reset(), vpe.Reset(), sc.Reset();
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                     nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx)) ||
+            FAILED(dev.As(&vdev)) || FAILED(ctx.As(&vctx)))
+            return false;
+        ComPtr<ID3D10Multithread> mt;  // bộ giải mã dùng thiết bị này từ luồng của nó
+        if (SUCCEEDED(dev.As(&mt))) mt->SetMultithreadProtected(TRUE);
+        UINT tok = 0;
+        if (FAILED(MFCreateDXGIDeviceManager(&tok, &mgr)) || FAILED(mgr->ResetDevice(dev.Get(), tok))) return false;
+        if (!hwnd) return true;
+        ComPtr<IDXGIDevice1> dd;
+        ComPtr<IDXGIAdapter> ad;
+        ComPtr<IDXGIFactory2> f;
+        if (FAILED(dev.As(&dd)) || FAILED(dd->GetAdapter(&ad)) || FAILED(ad->GetParent(IID_PPV_ARGS(&f)))) return false;
+        dd->SetMaximumFrameLatency(1);
+        RECT r;
+        GetClientRect(hwnd, &r);
+        DXGI_SWAP_CHAIN_DESC1 d{};
+        d.Width = scw = std::max<int>(1, r.right), d.Height = sch = std::max<int>(1, r.bottom);
+        d.Format = DXGI_FORMAT_B8G8R8A8_UNORM, d.SampleDesc.Count = 1, d.BufferCount = 2;
+        d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, d.Scaling = DXGI_SCALING_STRETCH;
+        if (FAILED(f->CreateSwapChainForHwnd(dev.Get(), hwnd, &d, nullptr, nullptr, &sc))) return false;
+        f->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+        return true;
+    }
+    bool start(bool hevc_) {  // mở bộ giải mã cho luồng mới (đổi H.264/HEVC thì mở lại)
+        hevc = hevc_, mft.Reset(), last.Reset();
+        if (!find(hevc, &mft) || !mft) return false;
+        ComPtr<IMFAttributes> at;
+        if (SUCCEEDED(mft->GetAttributes(&at))) at->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);  // ra khung ngay, không chờ khung sau
+        if (FAILED(mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)mgr.Get()))) return false;
+        ComPtr<IMFMediaType> it;
+        MFCreateMediaType(&it);
+        it->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        it->SetGUID(MF_MT_SUBTYPE, hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264);
+        it->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        MFSetAttributeSize(it.Get(), MF_MT_FRAME_SIZE, 1920, 1080);  // cỡ thật lấy từ SPS, báo qua STREAM_CHANGE
+        if (FAILED(mft->SetInputType(0, it.Get(), 0)) || !out_type()) return false;
+        mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        return true;
+    }
+    bool out_type() {
+        ComPtr<IMFMediaType> t;
+        for (DWORD i = 0; SUCCEEDED(mft->GetOutputAvailableType(0, i, &t)); i++) {
+            GUID g{};
+            t->GetGUID(MF_MT_SUBTYPE, &g);
+            if (g != MFVideoFormat_NV12) continue;
+            UINT32 tw = 0, th = 0;
+            MFGetAttributeSize(t.Get(), MF_MT_FRAME_SIZE, &tw, &th);
+            w = (int)tw, h = (int)th, crop = {0, 0, w, h};
+            vp.Reset();  // cỡ hình đổi: dựng lại bộ xử lý hình
+            MFVideoArea a{};
+            if (SUCCEEDED(t->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8*)&a, sizeof a, nullptr)) && a.Area.cx && a.Area.cy)
+                crop = {a.OffsetX.value, a.OffsetY.value, a.OffsetX.value + a.Area.cx, a.OffsetY.value + a.Area.cy};
+            return SUCCEEDED(mft->SetOutputType(0, t.Get(), 0));
+        }
+        return false;
+    }
+    // Giải một khung Annex B và vẽ. false: bộ giải mã hỏng hoặc mất card đồ hoạ, phải mở lại từ khung khoá.
+    bool feed(const char* p, size_t n, bool hevc_, int64_t t100ns) {
+        std::lock_guard g(m);
+        if ((!mft || hevc != hevc_) && !start(hevc_)) return false;
+        ComPtr<IMFSample> s;
+        ComPtr<IMFMediaBuffer> b;
+        BYTE* d;
+        if (FAILED(MFCreateSample(&s)) || FAILED(MFCreateMemoryBuffer((DWORD)n, &b)) || FAILED(b->Lock(&d, nullptr, nullptr))) return false;
+        memcpy(d, p, n);
+        b->Unlock();
+        b->SetCurrentLength((DWORD)n);
+        s->AddBuffer(b.Get());
+        s->SetSampleTime(t100ns);
+        if (FAILED(mft->ProcessInput(0, s.Get(), 0))) return mft.Reset(), false;
+        bool got = false;
+        for (;;) {
+            MFT_OUTPUT_DATA_BUFFER ob{};
+            DWORD st = 0;
+            HRESULT hr = mft->ProcessOutput(0, 1, &ob, &st);
+            if (ob.pEvents) ob.pEvents->Release();
+            if (hr == MF_E_TRANSFORM_STREAM_CHANGE && out_type()) continue;
+            if (FAILED(hr)) {
+                if (hr != MF_E_TRANSFORM_NEED_MORE_INPUT) return mft.Reset(), false;
+                break;
+            }
+            last.Attach(ob.pSample);
+            got = true;
+        }
+        return !got || present(false);
+    }
+    static RECT fit(int sw, int sh, int W, int H) {  // giữ tỉ lệ, viền đen
+        double k = std::min((double)W / std::max(1, sw), (double)H / std::max(1, sh));
+        int dw = std::max(1, (int)lround(sw * k)), dh = std::max(1, (int)lround(sh * k)), x = (W - dw) / 2, y = (H - dh) / 2;
+        return {x, y, x + dw, y + dh};
+    }
+    RECT shown(int W, int H) const {  // chỗ hình nằm trong vùng W×H sau khi xoay
+        int cw = crop.right - crop.left, ch = crop.bottom - crop.top;
+        return rot & 1 ? fit(ch, cw, W, H) : fit(cw, ch, W, H);
+    }
+    bool draw(ID3D11Texture2D* dst, int W, int H) {
+        ComPtr<IMFMediaBuffer> mb;
+        ComPtr<IMFDXGIBuffer> db;
+        ComPtr<ID3D11Texture2D> tex;
+        UINT slice = 0;
+        if (FAILED(last->GetBufferByIndex(0, &mb)) || FAILED(mb.As(&db)) || FAILED(db->GetResource(IID_PPV_ARGS(&tex)))) return false;
+        db->GetSubresourceIndex(&slice);
+        if (!vp || vpw != W || vph != H) {
+            D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, {60, 1}, (UINT)w, (UINT)h, {60, 1}, (UINT)W, (UINT)H,
+                                                  D3D11_VIDEO_USAGE_PLAYBACK_NORMAL};
+            vp.Reset(), vpe.Reset();
+            if (FAILED(vdev->CreateVideoProcessorEnumerator(&cd, &vpe)) || FAILED(vdev->CreateVideoProcessor(vpe.Get(), 0, &vp))) return false;
+            vpw = W, vph = H;
+        }
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv{};
+        iv.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D, iv.Texture2D.ArraySlice = slice;
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov{};
+        ov.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11VideoProcessorInputView> in;
+        ComPtr<ID3D11VideoProcessorOutputView> out;
+        if (FAILED(vdev->CreateVideoProcessorInputView(tex.Get(), vpe.Get(), &iv, &in)) ||
+            FAILED(vdev->CreateVideoProcessorOutputView(dst, vpe.Get(), &ov, &out)))
+            return false;
+        RECT to = shown(W, H), all{0, 0, W, H};
+        D3D11_VIDEO_COLOR black{};
+        black.RGBA.A = 1;
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE yuv{}, rgb{};  // PC phát BT.709 giới hạn; cửa sổ là RGB đủ dải
+        yuv.YCbCr_Matrix = 1, yuv.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+        rgb.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+        vctx->VideoProcessorSetStreamFrameFormat(vp.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        vctx->VideoProcessorSetStreamAutoProcessingMode(vp.Get(), 0, FALSE);  // không để driver tự "làm đẹp" màu
+        vctx->VideoProcessorSetStreamColorSpace(vp.Get(), 0, &yuv);
+        vctx->VideoProcessorSetOutputColorSpace(vp.Get(), &rgb);
+        vctx->VideoProcessorSetOutputBackgroundColor(vp.Get(), FALSE, &black);
+        vctx->VideoProcessorSetStreamSourceRect(vp.Get(), 0, TRUE, &crop);
+        vctx->VideoProcessorSetStreamDestRect(vp.Get(), 0, TRUE, &to);
+        vctx->VideoProcessorSetOutputTargetRect(vp.Get(), TRUE, &all);
+        vctx->VideoProcessorSetStreamRotation(vp.Get(), 0, rot != 0, (D3D11_VIDEO_PROCESSOR_ROTATION)rot);
+        D3D11_VIDEO_PROCESSOR_STREAM st{};
+        st.Enable = TRUE, st.pInputSurface = in.Get();
+        return SUCCEEDED(vctx->VideoProcessorBlt(vp.Get(), out.Get(), 0, 1, &st));
+    }
+    // Gọi khi đang giữ m. resize: chỉ luồng giao diện được đổi cỡ (DXGI có thể gửi tin cho cửa sổ, luồng mạng làm thì kẹt chéo).
+    bool present(bool resize) {
+        if (!sc) return true;
+        RECT r{};
+        GetClientRect(hwnd, &r);
+        int W = std::max<int>(1, r.right), H = std::max<int>(1, r.bottom);
+        if (resize && (W != scw || H != sch)) {
+            if (FAILED(sc->ResizeBuffers(0, W, H, DXGI_FORMAT_UNKNOWN, 0))) return false;
+            scw = W, sch = H;
+        }
+        ComPtr<ID3D11Texture2D> bb;
+        return !last || (SUCCEEDED(sc->GetBuffer(0, IID_PPV_ARGS(&bb))) && draw(bb.Get(), scw, sch) && SUCCEEDED(sc->Present(0, 0)));
+    }
+    void redraw(int r = -1) {  // luồng giao diện: đổi cỡ cửa sổ, xoay
+        std::lock_guard g(m);
+        if (r >= 0) rot = r & 3;
+        present(true);
+    }
+};
+
 // ======================= JSON tối thiểu (chỉ cho tin nhắn của trang) =======================
 static size_t jfind(const string& m, const char* key) {
     string pat = string("\"") + key + "\":";
@@ -655,11 +860,14 @@ static bool combo(string keys, bool down, std::vector<INPUT>& out) {
         if (k == "LMB") v.push_back(mouse_in(down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP));
         else if (k == "RMB") v.push_back(mouse_in(down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP));
         else if (k == "MMB") v.push_back(mouse_in(down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP));
+        else if (k == "X1MB" || k == "X2MB")  // nút bên hông chuột (lùi, tới)
+            v.push_back(mouse_in(down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP, 0, 0, k[1] == '1' ? XBUTTON1 : XBUTTON2));
         else if (k == "WHEELUP" || k == "WHEELDOWN") { if (down) v.push_back(mouse_in(MOUSEEVENTF_WHEEL, 0, 0, k == "WHEELUP" ? 120 : -120)); }
         else {
             int fn = k.size() >= 2 && k.size() <= 3 && k[0] == 'F' && isdigit((unsigned char)k[1]) ? atoi(k.c_str() + 1) : 0;
+            int raw = k.starts_with("VK") && k.size() <= 5 ? atoi(k.c_str() + 2) : 0;  // phím không có tên riêng (bàn phím số, NumLock...)
             WORD vk = VK.count(k) ? VK.at(k) : k.size() == 1 && isalnum((unsigned char)k[0]) ? (WORD)k[0]
-                    : fn >= 1 && fn <= 24 ? (WORD)(VK_F1 + fn - 1) : 0;
+                    : fn >= 1 && fn <= 24 ? (WORD)(VK_F1 + fn - 1) : raw >= VK_BACK && raw < 255 ? (WORD)raw : 0;
             if (!vk) return false;
             // Gửi scan code như bàn phím thật: game DirectInput/raw input bỏ qua phím chỉ có mã VK
             UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX);
@@ -673,6 +881,13 @@ static bool combo(string keys, bool down, std::vector<INPUT>& out) {
     if (!down) std::reverse(v.begin(), v.end());
     out.insert(out.end(), v.begin(), v.end());
     return true;
+}
+// Chiều ngược lại, cho cửa sổ Điều khiển PC khác: mã phím Windows -> tên phím mà combo() của PC kia hiểu.
+static string key_name(UINT vk) {
+    for (auto& [n, v] : VK) if (v == vk) return n;
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return string(1, (char)vk);
+    if (vk >= VK_F1 && vk <= VK_F24) return "F" + std::to_string(vk - VK_F1 + 1);
+    return "VK" + std::to_string(vk);
 }
 // mon: màn hình đang phát khi không phải màn hình chính (toạ độ trên desktop ảo)
 static bool translate(const string& m, std::vector<INPUT>& out, const RECT* mon = nullptr) {
@@ -887,12 +1102,13 @@ static bool send_all(SOCKET s, const char* p, size_t n) {
 }
 struct Tls {
     SOCKET s;
+    bool client = false;  // nối tới PC khác (cửa sổ Điều khiển PC); chứng chỉ do nơi gọi tự so với bản đã ghim
     CtxtHandle ctx{};
     bool has_ctx = false;
     SecPkgContext_StreamSizes sz{};
     string in, plain;  // in: bản mã chưa giải, plain: dữ liệu đã giải chưa đọc
     std::mutex wmu;
-    explicit Tls(SOCKET s_) : s(s_) {}
+    explicit Tls(SOCKET s_, bool client_ = false) : s(s_), client(client_) {}
     ~Tls() { if (has_ctx) DeleteSecurityContext(&ctx); }
     bool recv_more() {
         char b[16384];
@@ -901,17 +1117,23 @@ struct Tls {
         in.append(b, n);
         return true;
     }
+    string peer_hash();  // SHA-256 chứng chỉ của máy chủ, để ghim
     bool handshake() {  // cũng dùng cho tin sau bắt tay của TLS 1.3 (khi đó "in" đã có sẵn dữ liệu)
-        bool more = in.empty();
+        bool more = in.empty() && !(client && !has_ctx);  // máy khách gửi trước
         for (;;) {
             if (more && !recv_more()) return false;
             SecBuffer ib[2] = {{(ULONG)in.size(), SECBUFFER_TOKEN, in.data()}, {0, SECBUFFER_EMPTY, nullptr}};
             SecBuffer ob[1] = {{0, SECBUFFER_TOKEN, nullptr}};
             SecBufferDesc id{SECBUFFER_VERSION, 2, ib}, od{SECBUFFER_VERSION, 1, ob};
             ULONG attr;
-            SECURITY_STATUS r = AcceptSecurityContext(&g_cred, has_ctx ? &ctx : nullptr, &id,
-                ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT | ASC_REQ_CONFIDENTIALITY | ASC_REQ_EXTENDED_ERROR |
-                ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_STREAM, 0, has_ctx ? nullptr : &ctx, &od, &attr, nullptr);
+            SECURITY_STATUS r = client
+                ? InitializeSecurityContextW(&g_ccred, has_ctx ? &ctx : nullptr, nullptr,
+                    ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY | ISC_REQ_EXTENDED_ERROR |
+                    ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_MANUAL_CRED_VALIDATION, 0, 0, in.empty() ? nullptr : &id, 0,
+                    has_ctx ? nullptr : &ctx, &od, &attr, nullptr)
+                : AcceptSecurityContext(&g_cred, has_ctx ? &ctx : nullptr, &id,
+                    ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT | ASC_REQ_CONFIDENTIALITY | ASC_REQ_EXTENDED_ERROR |
+                    ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_STREAM, 0, has_ctx ? nullptr : &ctx, &od, &attr, nullptr);
             if (r == SEC_E_INCOMPLETE_MESSAGE) { more = true; continue; }
             if (ob[0].pvBuffer) {
                 bool ok = send_all(s, (char*)ob[0].pvBuffer, ob[0].cbBuffer);
@@ -984,14 +1206,20 @@ static string sha1_b64(const string& s) {
     return string(out, n);
 }
 static string ws_accept(const string& key) { return sha1_b64(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"); }
-static string ws_frame(int op, const string& p) {
+static string ws_frame(int op, const string& p, bool mask = false) {
     string h(1, (char)(0x80 | op));
-    if (p.size() < 126) h += (char)p.size();
-    else if (p.size() < 65536) h += (char)126, h += (char)(p.size() >> 8), h += (char)p.size();
-    else { h += (char)127; for (int i = 7; i >= 0; i--) h += (char)(p.size() >> (8 * i)); }
-    return h + p;
+    const int m = mask ? 0x80 : 0;
+    if (p.size() < 126) h += (char)(m | p.size());
+    else if (p.size() < 65536) h += (char)(m | 126), h += (char)(p.size() >> 8), h += (char)p.size();
+    else { h += (char)(m | 127); for (int i = 7; i >= 0; i--) h += (char)(p.size() >> (8 * i)); }
+    if (!mask) return h + p;
+    char k[4];
+    BCryptGenRandom(nullptr, (PUCHAR)k, 4, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    h.append(k, 4);
+    for (size_t i = 0; i < p.size(); i++) h += (char)(p[i] ^ k[i & 3]);
+    return h;
 }
-static bool ws_send(Tls& t, int op, const string& p) { string f = ws_frame(op, p); return t.send(f.data(), f.size()); }
+static bool ws_send(Tls& t, int op, const string& p) { string f = ws_frame(op, p, t.client); return t.send(f.data(), f.size()); }
 // shortcut: không ghép tin nhắn phân mảnh (FIN=0); trình duyệt không phân mảnh tin nhắn nhỏ.
 static bool ws_read(Tls& t, int& op, string& msg) {
     for (;;) {
@@ -1003,12 +1231,12 @@ static bool ws_read(Tls& t, int& op, string& msg) {
         if (len == 126) { if (!t.need(4)) return false; len = u(2) << 8 | u(3); hl = 4; }
         else if (len == 127) { if (!t.need(10)) return false; len = 0; for (int i = 0; i < 8; i++) len = len << 8 | u(2 + i); hl = 10; }
         bool masked = u(1) & 128;
-        if (len > (1 << 20) || !masked) return false;  // client bắt buộc che mặt nạ
-        if (!t.need(hl + 4 + len)) return false;
-        const char* mk = &t.plain[hl];
-        msg.assign(t.plain, hl + 4, len);
-        for (size_t i = 0; i < len; i++) msg[i] ^= mk[i & 3];
-        t.plain.erase(0, hl + 4 + len);
+        if (len > (t.client ? 32u << 20 : 1u << 20) || masked == t.client) return false;  // chỉ phía máy khách che mặt nạ
+        size_t ml = masked ? 4 : 0;
+        if (!t.need(hl + ml + len)) return false;
+        msg.assign(t.plain, hl + ml, len);
+        if (masked) for (size_t i = 0; i < len; i++) msg[i] ^= t.plain[hl + (i & 3)];
+        t.plain.erase(0, hl + ml + len);
         if (op == 9) { if (!ws_send(t, 10, msg)) return false; continue; }
         if (op == 10) continue;
         return op != 8;
@@ -1313,6 +1541,13 @@ static string sha256_hex(const string& s) {
     BCryptDestroyHash(h);
     BCryptCloseAlgorithmProvider(a, 0);
     return hexs(d, 32);
+}
+string Tls::peer_hash() {
+    PCCERT_CONTEXT c = nullptr;
+    if (QueryContextAttributes(&ctx, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &c) != SEC_E_OK || !c) return "";
+    string h = sha256_hex(string((const char*)c->pbCertEncoded, c->cbCertEncoded));
+    CertFreeCertificateContext(c);
+    return h;
 }
 static void save_devices() {  // gọi khi đang giữ g_devmu
     std::ofstream f(std::filesystem::path(g_devfile), std::ios::binary);
@@ -1828,14 +2063,12 @@ static string url_enc(const string& s) {  // khai báo trước ở phần tên 
 }
 // remotedesk://pair?n=tên máy&a=ip[:cổng],...&c=mã dùng một lần&f=SHA-256 chứng chỉ. Cổng 8443 thì bỏ cho mã QR nhỏ hơn.
 static string pair_url(const string& code) {
-    string a, name = "PC";
+    string a, name;
     for (auto ip : client_addrs()) {
         if (ip.ends_with(":8443")) ip.resize(ip.size() - 5);
         a += (a.empty() ? "" : ",") + ip;
     }
-    wchar_t comp[MAX_COMPUTERNAME_LENGTH + 1];
-    DWORD n = ARRAYSIZE(comp);
-    if (GetComputerNameW(comp, &n)) name = utf8(comp);
+    name = pc_name();
     string f = g_cert ? sha256_hex(string((const char*)g_cert->pbCertEncoded, g_cert->cbCertEncoded)) : "";
     return "remotedesk://pair?n=" + url_enc(name) + "&a=" + url_enc(a) + "&c=" + code + (f.empty() ? "" : "&f=" + f);
 }
@@ -2577,7 +2810,7 @@ struct Session {
         string km = read_file(g_dir + L"\\remote_keymap.json");
         string addrs;  // mọi địa chỉ của PC (LAN, Tailscale, IP công khai) để app tự chọn khi ở nhà hay ở ngoài
         for (auto& a : client_addrs()) addrs += (addrs.empty() ? "\"" : ",\"") + a + "\"";
-        ws_send(t, 1, R"({"t":"hello","addrs":[)" + addrs + "]" + (issued.empty() ? "" : R"(,"token":")" + issued + "\"") +
+        ws_send(t, 1, R"({"t":"hello","name":")" + jesc(pc_name()) + R"(","addrs":[)" + addrs + "]" + (issued.empty() ? "" : R"(,"token":")" + issued + "\"") +
                           R"(,"keymap":)" + (km.empty() ? string("null") : km) + udpj + "}");
         std::thread vt(&Session::video, this);
         while (ws_read(t, op, m)) {
@@ -2809,46 +3042,44 @@ static void client_thread(SOCKET s) {
     closesocket(s);
 }
 
-static SOCKET listen_on(int port) {
+static SOCKET listen_on(int port, bool loopback = g_test) {
     SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     sockaddr_in a{};
-    a.sin_family = AF_INET, a.sin_port = htons((u_short)port);
+    a.sin_family = AF_INET, a.sin_port = htons((u_short)port), a.sin_addr.s_addr = htonl(loopback ? INADDR_LOOPBACK : INADDR_ANY);
     if (bind(l, (sockaddr*)&a, sizeof a) || listen(l, 16)) { closesocket(l); return INVALID_SOCKET; }
     return l;
 }
 
+// TLS 1.3 (và 1.2 cho máy cũ) qua SCH_CREDENTIALS (Windows 10 1809+); SCHANNEL_CRED kiểu cũ không bật được TLS 1.3.
+// Chỉ bộ mã mạnh (SCH_USE_STRONG_CRYPTO); khoá chứng chỉ là khoá CNG nên ký RSA-PSS được như TLS 1.3 đòi.
+// cert = nullptr: phía máy khách, không để Windows tự kiểm chứng chỉ (PC kia dùng chứng chỉ tự ký, app ghim SHA-256).
+static bool tls_cred(CredHandle& h, PCCERT_CONTEXT cert) {
+    DWORD use = cert ? SECPKG_CRED_INBOUND : SECPKG_CRED_OUTBOUND;
+    DWORD flags = SCH_USE_STRONG_CRYPTO | (cert ? 0 : SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS);
+    TLS_PARAMETERS tp{};
+    tp.grbitDisabledProtocols = ~(DWORD)(cert ? SP_PROT_TLS1_2_SERVER | SP_PROT_TLS1_3_SERVER : SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT);
+    SCH_CREDENTIALS sc{};
+    sc.dwVersion = SCH_CREDENTIALS_VERSION, sc.dwFlags = flags;
+    sc.cCreds = cert ? 1 : 0, sc.paCred = cert ? &cert : nullptr;
+    sc.cTlsParameters = 1, sc.pTlsParameters = &tp;
+    if (AcquireCredentialsHandleW(nullptr, (LPWSTR)UNISP_NAME_W, use, nullptr, &sc, nullptr, nullptr, &h, nullptr) == SEC_E_OK) return true;
+    SCHANNEL_CRED old{};  // Windows cũ hơn: TLS 1.2
+    old.dwVersion = SCHANNEL_CRED_VERSION, old.dwFlags = flags;
+    old.cCreds = cert ? 1 : 0, old.paCred = cert ? &cert : nullptr;
+    old.grbitEnabledProtocols = cert ? SP_PROT_TLS1_2_SERVER : SP_PROT_TLS1_2_CLIENT;
+    return AcquireCredentialsHandleW(nullptr, (LPWSTR)UNISP_NAME_W, use, nullptr, &old, nullptr, nullptr, &h, nullptr) == SEC_E_OK;
+}
 static bool setup_tls(const std::wstring& cn, bool& created) {
     g_cert = ensure_cert(cn, local_ips(), created);
-    if (!g_cert) return false;
-    // TLS 1.3 (và 1.2 cho máy cũ) qua SCH_CREDENTIALS (Windows 10 1809+); SCHANNEL_CRED kiểu cũ không bật được TLS 1.3.
-    // Chỉ bộ mã mạnh (SCH_USE_STRONG_CRYPTO); khoá chứng chỉ là khoá CNG nên ký RSA-PSS được như TLS 1.3 đòi.
-    TLS_PARAMETERS tp{};
-    tp.grbitDisabledProtocols = ~(DWORD)(SP_PROT_TLS1_2_SERVER | SP_PROT_TLS1_3_SERVER);
-    SCH_CREDENTIALS sc{};
-    sc.dwVersion = SCH_CREDENTIALS_VERSION;
-    sc.cCreds = 1;
-    sc.paCred = &g_cert;
-    sc.dwFlags = SCH_USE_STRONG_CRYPTO;
-    sc.cTlsParameters = 1;
-    sc.pTlsParameters = &tp;
-    if (AcquireCredentialsHandleW(nullptr, (LPWSTR)UNISP_NAME_W, SECPKG_CRED_INBOUND, nullptr, &sc, nullptr, nullptr, &g_cred,
-                                  nullptr) == SEC_E_OK)
-        return true;
-    SCHANNEL_CRED old{};  // Windows cũ hơn: TLS 1.2
-    old.dwVersion = SCHANNEL_CRED_VERSION;
-    old.cCreds = 1;
-    old.paCred = &g_cert;
-    old.grbitEnabledProtocols = SP_PROT_TLS1_2_SERVER;
-    old.dwFlags = SCH_USE_STRONG_CRYPTO;
-    return AcquireCredentialsHandleW(nullptr, (LPWSTR)UNISP_NAME_W, SECPKG_CRED_INBOUND, nullptr, &old, nullptr, nullptr,
-                                     &g_cred, nullptr) == SEC_E_OK;
+    return g_cert && tls_cred(g_cred, g_cert) && tls_cred(g_ccred, nullptr);
 }
 
 // ======================= Giao diện Windows: kiểu Cài đặt của Windows 11/macOS, có bản tối =======================
 // Thanh bên chọn trang; thẻ trắng viền mảnh chia hàng; nút viên thuốc (xanh cho việc chính); phân đoạn kiểu Apple.
 // Theo chế độ sáng/tối của Windows (App mode) và tự đổi khi người dùng đổi.
 enum { ID_ACCOUNT = 101, ID_KICK, ID_FORGET, ID_ACC_SAVE, ID_ACC_CANCEL, ID_PAIR, ID_DDNS, ID_SEND, ID_RECVDIR, ID_UPDATE, ID_VNC,
-       ID_ACC_EDIT = 120, ID_SEG = 200, ID_NAV = 300 };  // phân đoạn: ID_SEG + nhóm*10 + vị trí; trang: ID_NAV + trang
+       ID_ACC_EDIT = 120, ID_PCADD = 130, ID_VROT, ID_VFULL, ID_VGAME, ID_VQUAL, ID_VCLOSE,  // ID_V*: cửa sổ điều khiển PC khác
+       ID_SEG = 200, ID_NAV = 300, ID_PCGO = 400, ID_PCDEL = 420 };  // phân đoạn: ID_SEG + nhóm*10 + vị trí; trang: ID_NAV + trang; PC: + hàng
 static DNS_SERVICE_REGISTER_REQUEST g_reg{};
 
 static std::wstring wide(const string& s) {
@@ -3064,21 +3295,43 @@ static VOID WINAPI rfb_resolved(DWORD st, PVOID, PDNS_SERVICE_INSTANCE in) {
     }
     if (in) DnsServiceFreeInstance(in);
 }
-static VOID WINAPI rfb_found(DWORD st, PVOID, PDNS_RECORD r) {
-    for (auto p = (PDNS_RECORDW)r; !st && p; p = p->pNext)  // API này luôn trả chuỗi Unicode
-        if (p->wType == DNS_TYPE_PTR && p->dwTtl) {  // TTL 0 là dịch vụ vừa tắt
-            // shortcut: yêu cầu phân giải không giải phóng (vài chục byte mỗi lần thấy iPhone), đủ cho app chạy cả ngày
-            struct Rq { DNS_SERVICE_RESOLVE_REQUEST q; DNS_SERVICE_CANCEL c; };
-            auto* rq = new Rq{{DNS_QUERY_REQUEST_VERSION1, 0, _wcsdup(p->Data.PTR.pNameHost), rfb_resolved, nullptr}, {}};
-            DnsServiceResolve(&rq->q, &rq->c);
+// PC khác trong mạng đang mở Remote Desk: tên máy -> địa chỉ (trang Điều khiển PC khác). Bỏ chính máy này.
+static std::mutex g_pcmu;
+static std::map<string, string> g_lan;
+static string mdns_label(const wchar_t* inst, const char* svc) {  // "TÊN-MÁY._remotedesk._tcp.local" -> "TÊN-MÁY"
+    string n = inst ? utf8(inst) : "";
+    return n.substr(0, n.find(svc));
+}
+static VOID WINAPI pc_resolved(DWORD st, PVOID, PDNS_SERVICE_INSTANCE in) {
+    if (!st && in && in->ip4Address) {
+        char b[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, in->ip4Address, b, sizeof b);
+        string n = mdns_label(in->pszInstanceName, "._remotedesk.");
+        std::lock_guard g(g_pcmu);
+        if (!n.empty() && _stricmp(n.c_str(), pc_name().c_str())) g_lan[n] = string(b) + ":" + std::to_string(in->wPort);
+    }
+    if (in) DnsServiceFreeInstance(in);
+}
+static VOID WINAPI mdns_found(DWORD st, PVOID resolved, PDNS_RECORD r) {  // resolved: hàm nhận kết quả phân giải
+    for (auto p = (PDNS_RECORDW)r; !st && p; p = p->pNext) {  // API này luôn trả chuỗi Unicode
+        if (p->wType != DNS_TYPE_PTR) continue;
+        if (!p->dwTtl) {  // TTL 0 là dịch vụ vừa tắt
+            std::lock_guard g(g_pcmu);
+            g_lan.erase(mdns_label(p->Data.PTR.pNameHost, "._remotedesk."));
+            continue;
         }
+        // shortcut: yêu cầu phân giải không giải phóng (vài chục byte mỗi lần thấy một máy), đủ cho app chạy cả ngày
+        struct Rq { DNS_SERVICE_RESOLVE_REQUEST q; DNS_SERVICE_CANCEL c; };
+        auto* rq = new Rq{{DNS_QUERY_REQUEST_VERSION1, 0, _wcsdup(p->Data.PTR.pNameHost), (PDNS_SERVICE_RESOLVE_COMPLETE)resolved, nullptr}, {}};
+        DnsServiceResolve(&rq->q, &rq->c);
+    }
     if (r) DnsRecordListFree(r, DnsFreeRecordList);
 }
-static void rfb_browse() {
-    static DNS_SERVICE_BROWSE_REQUEST q{};
-    static DNS_SERVICE_CANCEL c;
-    q.Version = DNS_QUERY_REQUEST_VERSION1, q.QueryName = L"_rfb._tcp.local", q.pBrowseCallback = rfb_found;
-    if (DnsServiceBrowse(&q, &c) != DNS_REQUEST_PENDING) logf("Không dò được iPhone (TrollVNC) qua Bonjour; nhập địa chỉ bằng tay");
+static void mdns_browse(const wchar_t* svc, PDNS_SERVICE_RESOLVE_COMPLETE resolved, const char* fail) {
+    struct Bq { DNS_SERVICE_BROWSE_REQUEST q{}; DNS_SERVICE_CANCEL c{}; };
+    auto* b = new Bq;  // dò suốt đời app
+    b->q.Version = DNS_QUERY_REQUEST_VERSION1, b->q.QueryName = svc, b->q.pBrowseCallback = mdns_found, b->q.pQueryContext = (PVOID)resolved;
+    if (DnsServiceBrowse(&b->q, &b->c) != DNS_REQUEST_PENDING) logf("%s", fail);
 }
 
 // Mật khẩu VNC lưu bằng DPAPI (chỉ tài khoản Windows này giải được), không để chữ rõ trong remote_settings.ini.
@@ -3151,10 +3404,7 @@ static VOID WINAPI mdns_done(DWORD status, PVOID, PDNS_SERVICE_INSTANCE inst) {
     if (inst) DnsServiceFreeInstance(inst);
 }
 static void mdns_register() {
-    wchar_t comp[MAX_COMPUTERNAME_LENGTH + 1];
-    DWORD n = ARRAYSIZE(comp);
-    GetComputerNameW(comp, &n);
-    std::wstring inst = std::wstring(comp) + L"._remotedesk._tcp.local", host = std::wstring(comp) + L".local";
+    std::wstring comp = wide(pc_name()), inst = comp + L"._remotedesk._tcp.local", host = comp + L".local";
     IP4_ADDRESS ip = 0;
     for (auto& s : reachable_ips()) if (!ip) inet_pton(AF_INET, s.c_str(), &ip);  // mDNS chỉ có trong LAN: ưu tiên IP LAN
     PCWSTR keys[] = {L"v"}, vals[] = {L"1"};
@@ -3186,10 +3436,11 @@ static HFONT g_font[F_COUNT];
 
 // Bố cục theo 96 DPI: thanh bên (tên app, các trang, trạng thái) và trang đang chọn ở bên phải.
 constexpr int WIN_W = 840, WIN_H = 440, X0 = 248, X1 = 812, BTN_X = X1 - 156, SEG_H = 30;  // BTN_X: nút ở mép phải của hàng
-enum Page { PG_HOME, PG_QUALITY, PG_REMOTE, PG_FILES, PG_VNC, PG_LOG };
+enum Page { PG_HOME, PG_PC, PG_QUALITY, PG_REMOTE, PG_FILES, PG_VNC, PG_LOG };
 constexpr int PG_COUNT = PG_LOG + 1;
 static const struct { const wchar_t *name, *glyph; COLORREF tile; } NAV[PG_COUNT] = {  // glyph: mã của Segoe Fluent Icons
-    {L"Tổng quan", L"\xE80F", RGB(0, 122, 255)},         {L"Chất lượng hình", L"\xE714", RGB(175, 82, 222)},
+    {L"Tổng quan", L"\xE80F", RGB(0, 122, 255)},         {L"Điều khiển PC khác", L"\xE977", RGB(48, 176, 199)},
+    {L"Chất lượng hình", L"\xE714", RGB(175, 82, 222)},
     {L"Truy cập từ xa", L"\xE774", RGB(40, 167, 69)},    {L"Chuyển file", L"\xE8B7", RGB(255, 149, 0)},
     {L"iPhone (TrollVNC)", L"\xE8EA", RGB(88, 86, 214)}, {L"Nhật ký", L"\xE81C", RGB(142, 142, 147)}};
 struct Card { int page; RECT r; int rows, radius; bool dashed; };  // rows > 1: kẻ vạch giữa các hàng
@@ -3245,6 +3496,7 @@ static bool system_dark() {
                  RRF_RT_REG_DWORD, nullptr, &v, &n);
     return v == 0;
 }
+static HWND view_hwnd();  // cửa sổ điều khiển PC khác đang mở
 static void apply_theme() {
     g_dark = system_dark();
     P = g_dark ? DARK : LIGHT;
@@ -3255,7 +3507,7 @@ static void apply_theme() {
     if (h_log) SetWindowTheme(h_log, g_dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);  // thanh cuộn tối theo nền
     BOOL dark = g_dark;
     COLORREF cap = P[R_CANVAS], txt = P[R_INK], border = P[R_HAIR];
-    for (HWND w : {g_hwnd, g_dlg}) {
+    for (HWND w : {g_hwnd, g_dlg, view_hwnd()}) {
         if (!w) continue;
         DwmSetWindowAttribute(w, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
         DwmSetWindowAttribute(w, DWMWA_CAPTION_COLOR, &cap, sizeof cap);  // thanh tiêu đề cùng màu nền (Windows 11)
@@ -3370,8 +3622,10 @@ static void apply_vis() {  // chỉ hiện điều khiển của trang đang xem
 static void set_off(HWND h, bool off) {  // ẩn theo tình trạng (vd. nút Ngắt chỉ có khi đang phát)
     for (auto& c : g_ctls) if (c.h == h && c.off != off) c.off = off, apply_vis();
 }
+static void refresh_pcs();
 static void show_page(int p) {
     g_page = p;
+    if (p == PG_PC) refresh_pcs();
     apply_vis();
     RedrawWindow(g_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);  // thẻ của trang mới, mục đang chọn ở thanh bên
 }
@@ -3583,6 +3837,7 @@ static void refresh_status() {
         std::lock_guard g(g_rfbmu);
         rfb = g_rfb_addr, rname = g_rfb_name;
     }
+    if (g_page == PG_PC) refresh_pcs();
     set_text(h_vncname, !rfb.empty() ? wide(rname) : !g_vnc_addr.empty() ? L"iPhone dùng lần trước" : L"Chưa thấy iPhone nào");
     set_text(h_vnc, !rfb.empty() ? wide(rfb) + L", có trong mạng này"
                     : !g_vnc_addr.empty() ? wide(g_vnc_addr) : L"Bật TrollVNC trên iPhone, hoặc bấm Điều khiển để nhập IP");
@@ -3713,22 +3968,23 @@ static void open_dialog(const wchar_t* cls, WNDPROC proc, const wchar_t* title, 
     MONITORINFO mi{sizeof mi};
     GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi);
     RECT a = mi.rcWork;  // giữa cửa sổ chính, không lòi khỏi màn hình
+    if (g_test) a = {o.left, o.top, o.left + 4000, o.top + 4000};  // chạy thử: nằm ngoài màn hình cùng cửa sổ chính
     int x = std::clamp((int)(o.left + (o.right - o.left - ww) / 2), (int)a.left, std::max((int)a.left, (int)a.right - ww));
     int y = std::clamp((int)(o.top + (o.bottom - o.top - hh) / 2), (int)a.top, std::max((int)a.top, (int)a.bottom - hh));
-    SetWindowPos(g_dlg, nullptr, x, y, ww, hh, SWP_NOZORDER);
+    SetWindowPos(g_dlg, nullptr, x, y, ww, hh, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 static void run_modal(HWND focus) {
     layout();
     apply_theme();
-    ShowWindow(g_dlg, SW_SHOW);
-    SetFocus(focus);
+    ShowWindow(g_dlg, g_test ? SW_SHOWNOACTIVATE : SW_SHOW);
+    if (!g_test) SetFocus(focus);  // SetFocus kéo cả cửa sổ lên trước
     EnableWindow(g_hwnd, FALSE);
     MSG m{};
     while (g_dlg && GetMessageW(&m, nullptr, 0, 0) > 0)
         if (!IsDialogMessageW(g_dlg, &m)) TranslateMessage(&m), DispatchMessageW(&m);
     if (m.message == WM_QUIT) PostQuitMessage((int)m.wParam);
     EnableWindow(g_hwnd, TRUE);
-    SetForegroundWindow(g_hwnd);
+    if (!g_test) SetForegroundWindow(g_hwnd);
     refresh_status();
 }
 static void account_dialog() {
@@ -3982,6 +4238,17 @@ static RECT vnc_fit(const RECT& cr, int w, int h) {  // giữ đúng tỉ lệ h
     int x = (cr.right - dw) / 2, y = (cr.bottom - dh) / 2;
     return {x, y, x + dw, y + dh};
 }
+static void center_note(HDC m, RECT r, const std::wstring& s) {  // dòng báo giữa nền đen: đang nối, lỗi
+    InflateRect(&r, -S(28), 0);
+    HGDIOBJ of = SelectObject(m, g_font[F_BODY]);
+    SetTextColor(m, RGB(235, 235, 240));
+    SetBkMode(m, TRANSPARENT);
+    RECT c = r;
+    DrawTextW(m, s.c_str(), -1, &c, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
+    r.top += (r.bottom - r.top - (c.bottom - c.top)) / 2;
+    DrawTextW(m, s.c_str(), -1, &r, DT_CENTER | DT_WORDBREAK);
+    SelectObject(m, of);
+}
 static std::shared_ptr<Vnc> g_vnc;  // một lúc một iPhone
 static LRESULT CALLBACK vnc_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     auto* v = (Vnc*)GetWindowLongPtrW(h, GWLP_USERDATA);
@@ -4020,16 +4287,7 @@ static LRESULT CALLBACK vnc_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                               DIB_RGB_COLORS, SRCCOPY);
                 return;
             }
-            RECT r = cr, c{};
-            InflateRect(&r, -S(28), 0);
-            HGDIOBJ of = SelectObject(m, g_font[F_BODY]);
-            SetTextColor(m, RGB(235, 235, 240));
-            SetBkMode(m, TRANSPARENT);
-            c = r;
-            DrawTextW(m, v->status.c_str(), -1, &c, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
-            OffsetRect(&r, 0, (cr.bottom - (c.bottom - c.top)) / 2);
-            DrawTextW(m, v->status.c_str(), -1, &r, DT_CENTER | DT_WORDBREAK);
-            SelectObject(m, of);
+            center_note(m, cr, v->status);
         });
         return 0;
     case WM_SIZE: InvalidateRect(h, nullptr, FALSE); return 0;
@@ -4185,6 +4443,844 @@ static void vnc_dialog() {
     if (g_vnc_go) vnc_open(g_vnc_addr, g_vnc_pass);  // mở sau khi hộp đóng hẳn, để cửa sổ iPhone nằm trên cùng
 }
 
+// ======================= Điều khiển PC khác =======================
+// Cửa sổ kiểu Moonlight ngay trong app, nói cùng giao thức với app iPhone và TV: TLS (ghim chứng chỉ) + WebSocket, hình giải mã
+// và xoay bằng GPU (Player). Chuột thường: con trỏ tới đâu PC kia theo tới đó; Chuột game: gửi độ dời như chuột cắm thẳng.
+// shortcut: hình chỉ đi TCP; mạng ngoài hay rớt gói thì cần thêm phía nhận UDP + Reed-Solomon như app iPhone (UDPVideo.swift).
+struct Pc {  // PC đã đăng nhập một lần: lần sau vào thẳng bằng khoá thiết bị
+    string name, addrs, user, cert, token;  // addrs: "ip:cổng,ip:cổng"; cert: SHA-256 chứng chỉ đã ghim
+    int rot = 0;
+};
+constexpr int PC_MAX = 10;
+static std::vector<Pc> g_pcs;  // dùng gần nhất trước (g_pcmu)
+
+static std::vector<string> split(const string& s, char c) {
+    std::vector<string> v;
+    std::stringstream ss(s);
+    for (string x; std::getline(ss, x, c);) if (!x.empty()) v.push_back(x);
+    return v;
+}
+static std::vector<string> jlist(const string& m, const char* key) {  // mảng chuỗi JSON (địa chỉ PC kia báo)
+    std::vector<string> v;
+    size_t p = jfind(m, key), e = p == string::npos ? p : m.find(']', p);
+    if (e == string::npos || m[p] != '[') return v;
+    for (size_t a; (a = m.find('"', p)) < e; p = a + 1) {
+        size_t b = m.find('"', a + 1);
+        if (b >= e) break;
+        v.push_back(m.substr(a + 1, b - a - 1)), a = b;
+    }
+    return v;
+}
+static string addr_norm(string a) {  // "192.168.1.5" -> "192.168.1.5:8443"; bỏ https:// người dùng chép từ trình duyệt
+    a = trim(a);
+    if (size_t p = a.find("://"); p != string::npos) a = a.substr(p + 3);
+    a = a.substr(0, a.find('/'));
+    size_t c = a.rfind(':');
+    int port = c == string::npos ? 8443 : atoi(a.c_str() + c + 1);
+    string host = a.substr(0, c);
+    bool ok = !host.empty() && host.size() < 254 && std::all_of(host.begin(), host.end(), [](unsigned char x) { return x < 128 && (isalnum(x) || x == '.' || x == '-'); });
+    return ok && port > 0 && port < 65536 ? host + ":" + std::to_string(port) : "";
+}
+static bool is_self(const string& addr) {  // nối vào chính mình thì chuột phím chạy vòng tròn
+    auto ips = local_ips();
+    return std::find(ips.begin(), ips.end(), addr.substr(0, addr.rfind(':'))) != ips.end() && addr.ends_with(":" + std::to_string(g_port));
+}
+static std::wstring pc_sec(int i) { return L"pc" + std::to_wstring(i); }
+static void load_pcs() {
+    auto rd = [](const std::wstring& sec, const wchar_t* k) {
+        wchar_t b[4096];
+        GetPrivateProfileStringW(sec.c_str(), k, L"", b, 4096, ini_path().c_str());
+        return utf8(b);
+    };
+    std::lock_guard g(g_pcmu);
+    g_pcs.clear();
+    for (int i = 0; i < PC_MAX; i++) {
+        auto sec = pc_sec(i);
+        Pc p{url_dec(rd(sec, L"name")), rd(sec, L"addrs"), url_dec(rd(sec, L"user")), rd(sec, L"cert"), dpapi(unhex(rd(sec, L"token")), false),
+             atoi(rd(sec, L"rot").c_str()) & 3};
+        if (!p.addrs.empty()) g_pcs.push_back(p);
+    }
+}
+static void save_pcs() {  // gọi khi đang giữ g_pcmu. Khoá thiết bị mã hoá DPAPI: chỉ tài khoản Windows này đọc được
+    if (g_pcs.size() > PC_MAX) g_pcs.resize(PC_MAX);
+    for (int i = 0; i < PC_MAX; i++) {
+        auto sec = pc_sec(i), ini = ini_path();
+        if (i >= (int)g_pcs.size()) {
+            WritePrivateProfileStringW(sec.c_str(), nullptr, nullptr, ini.c_str());
+            continue;
+        }
+        auto& p = g_pcs[i];
+        string t = dpapi(p.token, true), all;  // "khoá=giá trị" ngăn nhau bằng \0
+        for (auto& [k, v] : {std::pair<const char*, string>{"name", url_enc(p.name)}, {"addrs", p.addrs}, {"user", url_enc(p.user)}, {"cert", p.cert},
+                             {"token", hexs((const uint8_t*)t.data(), t.size())}, {"rot", std::to_string(p.rot)}})
+            all += string(k) + "=" + v + '\0';
+        WritePrivateProfileSectionW(sec.c_str(), wide(all).c_str(), ini.c_str());
+    }
+}
+static bool same_pc(const Pc& a, const Pc& b) {  // theo tên máy; chưa biết tên thì theo địa chỉ (hai mạng khác nhau hay trùng 192.168.x.x)
+    if (!a.name.empty() && !b.name.empty()) return !_stricmp(a.name.c_str(), b.name.c_str());
+    auto x = split(a.addrs, ','), y = split(b.addrs, ',');
+    return std::any_of(x.begin(), x.end(), [&](auto& i) { return std::find(y.begin(), y.end(), i) != y.end(); });
+}
+static void remember_pc(const Pc& p) {  // lên đầu danh sách
+    std::lock_guard g(g_pcmu);
+    std::erase_if(g_pcs, [&](auto& x) { return same_pc(x, p); });
+    g_pcs.insert(g_pcs.begin(), p);
+    save_pcs();
+}
+static std::vector<string> pc_targets(const Pc& p) {  // chỗ vừa thấy trong mạng này trước, rồi các địa chỉ PC đó từng báo
+    std::vector<string> v;
+    {
+        std::lock_guard g(g_pcmu);
+        if (auto it = g_lan.find(p.name); it != g_lan.end()) v.push_back(it->second);
+    }
+    for (auto& a : split(p.addrs, ',')) if (std::find(v.begin(), v.end(), a) == v.end()) v.push_back(a);
+    return v;
+}
+// Nối cùng lúc tới mọi địa chỉ (LAN, Tailscale, tên miền, IP công khai), giữ kết nối thông trước: ở nhà hay ở xa đều vào được.
+static SOCKET connect_any(const std::vector<string>& addrs, string& used, int ms) {
+    struct Race {
+        std::mutex m;
+        std::condition_variable c;
+        SOCKET s = INVALID_SOCKET;
+        string used;
+        size_t left;
+    };
+    auto r = std::make_shared<Race>();
+    r->left = addrs.size();
+    for (auto& a : addrs)
+        std::thread([r, a, ms] {
+            size_t c = a.rfind(':');
+            SOCKET s = tcp_connect(a.substr(0, c), atoi(a.c_str() + c + 1), ms);
+            std::lock_guard g(r->m);
+            r->left--;
+            if (s != INVALID_SOCKET && r->used.empty()) r->s = s, r->used = a;
+            else if (s != INVALID_SOCKET) closesocket(s);  // tới sau
+            r->c.notify_all();
+        }).detach();
+    std::unique_lock g(r->m);
+    r->c.wait(g, [&] { return !r->used.empty() || !r->left; });
+    used = r->used;
+    return r->s;
+}
+
+// Véc-tơ nhìn thấy trên màn (hình đã xoay rot*90 độ theo chiều kim đồng hồ) -> véc-tơ trên màn hình PC kia.
+static void unrotate(double& x, double& y, int rot) {
+    double a = x, b = y;
+    if (rot == 1) x = b, y = -a;
+    else if (rot == 2) x = -a, y = -b;
+    else if (rot == 3) x = -b, y = a;
+}
+
+#define WM_APP_VIEW (WM_APP + 4)  // luồng mạng báo cửa sổ điều khiển PC: wParam là VM_*
+enum { VM_OPEN, VM_LIVE, VM_LOST, VM_END };
+enum { VE_RETRY, VE_FAIL, VE_LOGIN, VE_CERT };  // phiên kết thúc: tự nối lại / báo lỗi / hỏi tài khoản / hỏi tin chứng chỉ mới
+constexpr int VIEW_BAR = 48;
+struct View {
+    string pass;  // mật khẩu vừa gõ, xoá khi PC kia đã cấp khoá thiết bị
+    Player play;
+    HWND hwnd = nullptr, video = nullptr, b_full = nullptr, b_game = nullptr, info = nullptr;
+    std::atomic<bool> stop{false}, live{false};
+    std::atomic<int> rot{0};  // số lần xoay 90 độ
+    std::atomic<uint64_t> frames{0}, bytes{0};
+    std::mutex sm;  // s: luồng giao diện đóng socket cho luồng mạng thoát
+    SOCKET s = INVALID_SOCKET;
+    std::mutex im;  // các trường dưới: luồng mạng ghi, luồng giao diện đọc
+    Pc pc;
+    std::wstring status = L"Đang kết nối…";
+    string enc;
+    int vw = 0, vh = 0, q[4] = {-1, -1, -1, -1}, disp[2] = {0, 1}, ping = 0;
+    // Hàng đợi gửi: luồng riêng gửi đi để móc bàn phím và cửa sổ không bao giờ phải chờ mạng. Di chuột dồn lại khi mạng bận.
+    struct Out { char k; double x, y; string s; };  // k: 'm' vị trí, 'r' độ dời, 'w' cuộn, 's' tin khác
+    std::mutex qm;
+    std::condition_variable qc;
+    std::deque<Out> out;
+    // của luồng giao diện
+    bool full = false, bar = true, game = false;
+    WINDOWPLACEMENT wp{};
+    HHOOK hook = nullptr;
+    std::vector<UINT> keys;       // phím đang giữ trên PC kia: thả hết khi cửa sổ mất focus
+    std::vector<string> buttons;  // nút chuột đang giữ
+    uint64_t pf = 0, pb = 0;
+
+    void push(char k, double x, double y, string m = "") {
+        if (!live) return;
+        {
+            std::lock_guard g(qm);
+            if (!out.empty() && out.back().k == k && k == 'm') out.back().x = x, out.back().y = y;
+            else if (!out.empty() && out.back().k == k && k != 's') out.back().x += x, out.back().y += y;
+            else if (out.size() < 2000) out.push_back({k, x, y, std::move(m)});
+        }
+        qc.notify_one();
+    }
+    void say(const string& m) { push('s', 0, 0, m); }
+    Pc snap() {  // bản chép của pc kèm góc xoay đang dùng
+        std::lock_guard g(im);
+        pc.rot = rot;
+        return pc;
+    }
+    std::wstring who() {
+        Pc p = snap();
+        return wide(p.name.empty() ? split(p.addrs + ",", ',')[0] : p.name);
+    }
+    void key(const string& name, bool down) { say(R"({"t":"k","keys":")" + jesc(name) + R"(","d":)" + (down ? "1}" : "0}")); }
+    static string json(const Out& o) {
+        if (o.k == 's') return o.s;
+        char b[96];
+        if (o.k == 'm') snprintf(b, sizeof b, R"({"t":"m","x":%.5f,"y":%.5f})", o.x, o.y);
+        else snprintf(b, sizeof b, R"({"t":"%c","dx":%.0f,"dy":%.0f})", o.k, o.x, o.y);
+        return b;
+    }
+};
+static std::shared_ptr<View> g_view;  // một lúc một PC
+static HWND view_hwnd() { return g_view ? g_view->hwnd : nullptr; }
+
+static void view_status(View& v, const std::wstring& s) {
+    {
+        std::lock_guard g(v.im);
+        v.status = s;
+    }
+    InvalidateRect(v.hwnd, nullptr, FALSE);
+}
+
+// Một phiên tới PC kia; trả VE_*. was_live: lần trước đã có hình, nên không nối được thì cứ thử tiếp thay vì báo lỗi.
+static int view_session(View& v, std::wstring& why, bool was_live) {
+    const Pc pc = v.snap();
+    auto to = pc_targets(pc);
+    string used, h;
+    std::unique_ptr<Tls> t;
+    SOCKET s = INVALID_SOCKET;
+    bool strange = false;
+    for (;;) {  // cùng địa chỉ 192.168.x.x ở mạng khác có thể là máy lạ: sai chứng chỉ thì thử địa chỉ còn lại trước khi hỏi
+        t.reset();
+        if (s != INVALID_SOCKET) closesocket(s);
+        s = to.empty() ? INVALID_SOCKET : connect_any(to, used, 6000);
+        {
+            std::lock_guard g(v.sm);
+            v.s = s;
+        }
+        if (s == INVALID_SOCKET || v.stop) break;
+        t = std::make_unique<Tls>(s, true);
+        DWORD ms = 15000;
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (char*)&ms, sizeof ms);
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&ms, sizeof ms);  // PC kia trả pong mỗi giây: im 15 giây là mất kết nối
+        if (t->handshake()) {
+            h = t->peer_hash();
+            if (!h.empty() && (pc.cert.empty() || pc.cert == h)) break;
+            strange = true;
+        }
+        std::erase(to, used);
+    }
+    struct Closer {  // mọi đường thoát: đóng socket sau khi luồng giao diện không còn thấy nó
+        View& v;
+        SOCKET s;
+        ~Closer() {
+            {
+                std::lock_guard g(v.sm);
+                v.s = INVALID_SOCKET;
+            }
+            if (s != INVALID_SOCKET) closesocket(s);
+        }
+    } closer{v, s};
+    if (s == INVALID_SOCKET) {
+        if (strange) return VE_CERT;
+        why = L"Không kết nối được tới " + v.who() +
+              L". Kiểm tra PC đó đang bật, Remote Desk đang mở, và hai máy cùng mạng (hoặc PC đó đã bật \"Từ Internet\" hay Tailscale).";
+        return was_live ? VE_RETRY : VE_FAIL;
+    }
+    uint8_t rk[16];
+    BCryptGenRandom(nullptr, rk, sizeof rk, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    string rq = "GET /ws HTTP/1.1\r\nHost: " + used + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " +
+                b64(rk, sizeof rk) + "\r\n\r\n";
+    if (!t->send(rq.data(), rq.size())) return VE_RETRY;
+    size_t e;
+    while ((e = t->plain.find("\r\n\r\n")) == string::npos) if (t->plain.size() > 16384 || !t->fill()) return VE_RETRY;
+    if (!t->plain.starts_with("HTTP/1.1 101")) return why = L"Máy ở địa chỉ này không phải Remote Desk.", VE_FAIL;
+    t->plain.erase(0, e + 4);
+    MONITORINFO mi{sizeof mi};
+    GetMonitorInfoW(MonitorFromWindow(v.hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+    int fw = mi.rcMonitor.right - mi.rcMonitor.left, fh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    if (pc.rot & 1) std::swap(fw, fh);
+    static const bool hevc = Player::find(true);
+    string auth = R"({"token":")" + pc.token + "\"" + (v.pass.empty() ? "" : R"(,"user":")" + jesc(pc.user) + R"(","pass":")" + jesc(v.pass) + "\"") +
+                  R"(,"hevc":)" + (hevc ? "true" : "false") + R"(,"fw":)" + std::to_string(fw) + R"(,"fh":)" + std::to_string(fh) + "}";
+    if (!ws_send(*t, 1, auth)) return VE_RETRY;
+    SecureZeroMemory(auth.data(), auth.size());
+
+    std::atomic<bool> done{false};
+    std::thread tx([&] {
+        std::unique_lock g(v.qm);
+        while (!done) {
+            v.qc.wait(g, [&] { return done || !v.out.empty(); });
+            auto batch = std::move(v.out);
+            v.out.clear();
+            g.unlock();
+            for (auto& o : batch) if (!done && !ws_send(*t, 1, View::json(o))) break;
+            g.lock();
+        }
+    });
+    int op = 0, bad = 0, end = VE_RETRY;
+    string m;
+    bool need_key = true;
+    double shape = 0;  // tỉ lệ hình đang hiện; 0 = chưa có hình
+    for (int64_t n = 0; ws_read(*t, op, m);) {
+        if (op == 2 && m.size() > 1) {
+            if (need_key && !(m[0] & 1)) continue;
+            if (v.play.feed(m.data() + 1, m.size() - 1, m[0] & 2, n++ * 166667)) {
+                need_key = false, bad = 0;
+                RECT c = v.play.crop;
+                double a = (double)(c.right - c.left) / std::max<LONG>(1, c.bottom - c.top);
+                if (std::abs(a - shape) > 0.02) shape = a, PostMessageW(v.hwnd, WM_APP_VIEW, VM_LIVE, 0);  // hình đầu tiên, hoặc đổi sang màn hình dáng khác
+                v.frames++, v.bytes += m.size();
+            } else {
+                need_key = true, v.say(R"({"t":"key"})");
+                if (++bad >= 5) {  // mất card đồ hoạ (đổi driver, rút dock) thì nối lại; chưa từng có hình thì máy này không giải mã được
+                    if (!shape && !was_live) end = VE_FAIL, why = L"Card đồ hoạ của máy này không giải mã được hình. Cập nhật driver, hoặc mở https://" +
+                                                                  wide(used) + L" bằng Edge hay Chrome.";
+                    break;
+                }
+            }
+            continue;
+        }
+        string ty, x;
+        double d;
+        if (op != 1 || !jstr(m, "t", ty)) continue;
+        if (ty == "hello") {
+            string all = used;
+            for (auto& a : jlist(m, "addrs")) if (a != used && !addr_norm(a).empty()) all += "," + a;
+            {
+                std::lock_guard g(v.im);
+                if (jstr(m, "token", x) && x.size() == 64) v.pc.token = x;
+                if (jstr(m, "name", x) && !x.empty()) v.pc.name = x;
+                v.pc.cert = h, v.pc.addrs = all;
+            }
+            SecureZeroMemory(v.pass.data(), v.pass.size());
+            v.pass.clear();
+            remember_pc(v.snap());
+            v.live = true;
+            logf("Đang điều khiển PC %s (%s)", utf8(v.who()).c_str(), used.c_str());
+        } else if (ty == "pong") {
+            std::lock_guard g(v.im);
+            if (jnum(m, "c", d)) v.ping = (int)std::max(0.0, (double)GetTickCount64() - d);
+            jstr(m, "enc", v.enc);
+            auto ints = [&](const char* k, int* o, int cnt) {
+                size_t p = jfind(m, k);
+                if (p == string::npos || m[p] != '[') return;
+                const char* c = m.c_str() + p + 1;
+                for (int i = 0; i < cnt; i++, c = strchr(c, ',') ? strchr(c, ',') + 1 : c) o[i] = atoi(c);
+            };
+            int sz[2] = {};
+            ints("size", sz, 2), ints("q", v.q, 4), ints("disp", v.disp, 2);
+            v.vw = sz[0], v.vh = sz[1];
+        } else if (ty == "badlogin") {
+            end = VE_LOGIN;
+            break;
+        } else if (ty == "noaccount") {
+            end = VE_FAIL, why = L"PC kia chưa có tài khoản. Mở Remote Desk trên PC đó và bấm \"Tạo tài khoản\".";
+            break;
+        } else if (ty == "locked") {
+            end = VE_FAIL, why = L"Nhập sai quá nhiều lần nên PC kia tạm khoá máy này. Thử lại sau vài phút.";
+            break;
+        }
+    }
+    if (op == 8 && m.size() >= 2) {
+        int code = (uint8_t)m[0] << 8 | (uint8_t)m[1];
+        if (code == 4000) end = VE_FAIL, why = L"Một thiết bị khác vừa kết nối tới PC kia.";
+        if (code == 4001) end = VE_FAIL, why = L"PC kia đã ngắt kết nối.";
+    }
+    v.live = false, done = true;
+    v.qc.notify_all();
+    shutdown(s, SD_BOTH);
+    tx.join();
+    std::lock_guard g(v.qm);
+    v.out.clear();
+    return end;
+}
+static void view_thread(std::shared_ptr<View> v) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::wstring why;
+    int end = VE_RETRY;
+    for (bool was = false; !v->stop && end == VE_RETRY;) {
+        if (!SendMessageW(v->hwnd, WM_APP_VIEW, VM_OPEN, 0)) {
+            why = L"Máy này không mở được card đồ hoạ để giải mã hình.", end = VE_FAIL;
+            break;
+        }
+        uint64_t f0 = v->frames;
+        end = view_session(*v, why, was);
+        was |= v->frames != f0;
+        if (v->stop || end != VE_RETRY) break;
+        SendMessageW(v->hwnd, WM_APP_VIEW, VM_LOST, 0);
+        for (int i = 0; i < 20 && !v->stop; i++) Sleep(100);
+    }
+    if (!v->stop) {
+        if (end == VE_FAIL) view_status(*v, why), logf("Điều khiển PC: %s", utf8(why).c_str());
+        SendMessageW(v->hwnd, WM_APP_VIEW, VM_END, end);
+    }
+    CoUninitialize();
+}
+
+static int VS(const View& v, int x) { return MulDiv(x, GetDpiForWindow(v.hwnd), 96); }
+static void view_layout(View& v) {
+    RECT r;
+    GetClientRect(v.hwnd, &r);
+    int b = v.bar ? VS(v, VIEW_BAR) : 0;
+    // toàn màn hình: thanh hiện ra thì đẩy hình xuống chứ không co lại, hình không nhảy cỡ
+    if (v.video) MoveWindow(v.video, 0, b, r.right, std::max<int>(1, v.full ? r.bottom : r.bottom - b), TRUE);
+    for (auto& c : g_ctls) {
+        if (c.parent != v.hwnd) continue;
+        if (c.h == v.info) MoveWindow(c.h, S(c.x), S(c.y), std::max<int>(0, r.right - S(c.x + 10)), S(c.h_), TRUE);
+        ShowWindow(c.h, v.bar ? SW_SHOWNA : SW_HIDE);
+    }
+    InvalidateRect(v.hwnd, nullptr, FALSE);
+}
+static void view_clip(View& v) {  // chuột game: nhốt con trỏ trong hình để không bấm nhầm ra ngoài
+    RECT r{};
+    if (v.game && v.live && GetFocus() == v.video) {
+        GetClientRect(v.video, &r);
+        MapWindowPoints(v.video, nullptr, (POINT*)&r, 2);
+        ClipCursor(&r);
+    } else ClipCursor(nullptr);
+}
+static void view_release(View& v) {  // mất focus: thả mọi phím và nút đang giữ, không để kẹt trên PC kia
+    for (UINT k : v.keys) v.key(key_name(k), false);
+    for (auto& b : v.buttons) v.key(b, false);
+    v.keys.clear(), v.buttons.clear();
+}
+static void view_title(View& v) {
+    SetWindowTextW(v.hwnd, (v.who() + (v.game ? L" - Ctrl+Alt+Shift+M: thả chuột" : L" - Remote Desk")).c_str());
+}
+static void view_game(View& v, bool on) {
+    v.game = on;
+    RAWINPUTDEVICE rd{1, 2, (DWORD)(on ? 0 : RIDEV_REMOVE), on ? v.video : nullptr};  // độ dời thật của chuột, không qua gia tốc con trỏ
+    RegisterRawInputDevices(&rd, 1, sizeof rd);
+    SetWindowTextW(v.b_game, on ? L"Chuột: game" : L"Chuột: thường");
+    InvalidateRect(v.b_game, nullptr, FALSE);
+    view_title(v);
+    view_clip(v);
+}
+static void view_full(View& v, bool on) {
+    DWORD st = GetWindowLongW(v.hwnd, GWL_STYLE);
+    v.full = on, v.bar = !on;
+    if (on) {
+        v.wp.length = sizeof v.wp;
+        GetWindowPlacement(v.hwnd, &v.wp);
+        MONITORINFO mi{sizeof mi};
+        GetMonitorInfoW(MonitorFromWindow(v.hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+        RECT r = mi.rcMonitor;
+        if (g_test) OffsetRect(&r, 20000, 0);
+        SetWindowLongW(v.hwnd, GWL_STYLE, st & ~WS_OVERLAPPEDWINDOW);
+        SetWindowPos(v.hwnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+    } else {
+        SetWindowLongW(v.hwnd, GWL_STYLE, st | WS_OVERLAPPEDWINDOW);
+        SetWindowPlacement(v.hwnd, &v.wp);
+        SetWindowPos(v.hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
+    }
+    SetWindowTextW(v.b_full, on ? L"Thu nhỏ" : L"Toàn màn hình");
+    view_layout(v);
+    view_clip(v);
+}
+static void view_fit(View& v) {  // cửa sổ thường: ôm vừa hình (lúc có hình đầu tiên, lúc xoay), không lòi khỏi màn hình
+    if (v.full || IsZoomed(v.hwnd) || !v.play.crop.right) return;
+    int w = v.play.crop.right - v.play.crop.left, h = v.play.crop.bottom - v.play.crop.top, b = VS(v, VIEW_BAR);
+    if (v.rot & 1) std::swap(w, h);
+    MONITORINFO mi{sizeof mi};
+    GetMonitorInfoW(MonitorFromWindow(v.hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+    RECT a = mi.rcWork, cur, rc{};
+    double k = std::min({(a.right - a.left) * 0.85 / w, ((a.bottom - a.top) * 0.9 - b) / h, 1.0});
+    rc.right = std::max<LONG>((LONG)(w * k), VS(v, 520)), rc.bottom = (LONG)(h * k) + b;
+    AdjustWindowRectExForDpi(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0, GetDpiForWindow(v.hwnd));
+    int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
+    GetWindowRect(v.hwnd, &cur);
+    int x = (cur.left + cur.right - ww) / 2, y = (cur.top + cur.bottom - wh) / 2;
+    if (!g_test) x = std::clamp(x, (int)a.left, std::max((int)a.left, (int)a.right - ww)), y = std::clamp(y, (int)a.top, std::max((int)a.top, (int)a.bottom - wh));
+    SetWindowPos(v.hwnd, nullptr, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+static void view_rotate(View& v) {
+    v.rot = (v.rot + 1) & 3;
+    v.play.redraw(v.rot);
+    view_fit(v);
+    if (v.live) remember_pc(v.snap());  // lần sau vào PC này vẫn xoay như vậy
+}
+// Phím bấm trong cửa sổ. true: đã gửi sang PC kia (hoặc là phím tắt của app), Windows máy này không xử lý nữa.
+static bool view_key(View& v, UINT vk, bool down) {
+    auto held = [&](UINT a, UINT b) { return std::find_if(v.keys.begin(), v.keys.end(), [&](UINT k) { return k == a || k == b; }) != v.keys.end(); };
+    if (down && held(VK_LCONTROL, VK_RCONTROL) && held(VK_LMENU, VK_RMENU) && held(VK_LSHIFT, VK_RSHIFT)) {
+        int id = vk == 'R' ? ID_VROT : vk == 'F' ? ID_VFULL : vk == 'M' ? ID_VGAME : vk == 'Q' ? ID_VCLOSE : 0;
+        if (id) return PostMessageW(v.hwnd, WM_COMMAND, id, 0), true;
+    }
+    bool was = std::find(v.keys.begin(), v.keys.end(), vk) != v.keys.end();
+    if (!down && !was) return true;  // phím nhả của phím tắt
+    if (down && !was) v.keys.push_back(vk);
+    if (!down) std::erase(v.keys, vk);
+    v.key(key_name(vk), down);
+    return true;
+}
+// Móc bàn phím khi cửa sổ đang được chọn: phím Windows, Alt+Tab, Alt+F4 cũng sang PC kia. Đứng trước cả bộ gõ tiếng Việt của
+// máy này, nên chữ có dấu do bộ gõ trên PC kia lo. Móc thấy phím của cả máy: cửa sổ không ở trước mặt thì tuyệt đối không đụng tới.
+static LRESULT CALLBACK view_hook(int code, WPARAM wp, LPARAM lp) {
+    auto k = (KBDLLHOOKSTRUCT*)lp;
+    if (code == HC_ACTION && g_view && g_view->live && GetForegroundWindow() == g_view->hwnd && view_key(*g_view, k->vkCode, wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN)) return 1;
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+static LRESULT CALLBACK video_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    View* v = g_view.get();
+    if (!v || v->video != h) return DefWindowProcW(h, msg, wp, lp);
+    auto point = [&](int cx, int cy) {  // điểm trong vùng hình -> 0..1 trên màn hình PC kia
+        RECT r;
+        GetClientRect(h, &r);
+        RECT d = v->play.shown(r.right, r.bottom);
+        double x = (cx - (d.left + d.right) / 2.0) / std::max<LONG>(1, d.right - d.left), y = (cy - (d.top + d.bottom) / 2.0) / std::max<LONG>(1, d.bottom - d.top);
+        unrotate(x, y, v->rot);
+        v->push('m', std::clamp(x + 0.5, 0.0, 1.0), std::clamp(y + 0.5, 0.0, 1.0));
+    };
+    auto button = [&](const char* name, bool down) {
+        if (!v->game) point((short)LOWORD(lp), (short)HIWORD(lp));
+        if (down && !g_test) SetFocus(h);
+        if (down) SetCapture(h), v->buttons.push_back(name);
+        else std::erase(v->buttons, name);
+        if (v->buttons.empty()) ReleaseCapture();
+        v->key(name, down);
+        return msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP ? TRUE : 0;
+    };
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: ValidateRect(h, nullptr), v->play.redraw(); return 0;
+    case WM_SIZE: v->play.redraw(), view_clip(*v); return 0;
+    case WM_SETCURSOR:  // con trỏ của PC kia đã có trong hình
+        if (!v->live || LOWORD(lp) != HTCLIENT) break;
+        SetCursor(nullptr);
+        return TRUE;
+    case WM_MOUSEMOVE: {
+        int y = (short)HIWORD(lp);
+        if (v->full && !v->game && v->buttons.empty() && v->bar != (v->bar ? y < VS(*v, 24) : y <= 0))  // chạm mép trên: hiện thanh
+            v->bar = !v->bar, view_layout(*v);
+        if (!v->game) point((short)LOWORD(lp), y);
+        return 0;
+    }
+    case WM_INPUT: {
+        RAWINPUT ri;
+        UINT n = sizeof ri;
+        if (v->game && GetRawInputData((HRAWINPUT)lp, RID_INPUT, &ri, &n, sizeof(RAWINPUTHEADER)) != (UINT)-1 && ri.header.dwType == RIM_TYPEMOUSE &&
+            !(ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) && (ri.data.mouse.lLastX || ri.data.mouse.lLastY)) {
+            double x = ri.data.mouse.lLastX, y = ri.data.mouse.lLastY;
+            unrotate(x, y, v->rot);
+            v->push('r', x, y);
+        }
+        break;
+    }
+    case WM_LBUTTONDOWN: return button("LMB", true);
+    case WM_LBUTTONUP: return button("LMB", false);
+    case WM_RBUTTONDOWN: return button("RMB", true);
+    case WM_RBUTTONUP: return button("RMB", false);
+    case WM_MBUTTONDOWN: return button("MMB", true);
+    case WM_MBUTTONUP: return button("MMB", false);
+    case WM_XBUTTONDOWN: return button(HIWORD(wp) == XBUTTON1 ? "X1MB" : "X2MB", true);
+    case WM_XBUTTONUP: return button(HIWORD(wp) == XBUTTON1 ? "X1MB" : "X2MB", false);
+    case WM_MOUSEWHEEL: v->push('w', 0, GET_WHEEL_DELTA_WPARAM(wp)); return 0;
+    case WM_MOUSEHWHEEL: v->push('w', GET_WHEEL_DELTA_WPARAM(wp), 0); return 0;
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
+    case WM_KEYUP:
+    case WM_SYSKEYUP: {  // chỉ tới đây khi không móc được bàn phím
+        if (v->hook) return 0;
+        UINT vk = (UINT)wp;
+        if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU) {  // phân biệt phím trái, phải
+            UINT r = MapVirtualKeyW((lp >> 16 & 0xFF) | (lp & (1 << 24) ? 0xE000 : 0), MAPVK_VSC_TO_VK_EX);
+            if (r) vk = r;
+        }
+        view_key(*v, vk, msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+        return 0;
+    }
+    case WM_SYSCHAR: return 0;
+    case WM_SETFOCUS:
+        if (!v->hook && !g_test) v->hook = SetWindowsHookExW(WH_KEYBOARD_LL, view_hook, GetModuleHandleW(nullptr), 0);
+        view_clip(*v);
+        return 0;
+    case WM_KILLFOCUS:
+        if (v->hook) UnhookWindowsHookEx(v->hook), v->hook = nullptr;
+        view_release(*v);
+        ClipCursor(nullptr);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+// Menu Chất lượng: các mức chọn nhanh như trang Chất lượng hình, chấm ở mức PC kia đang dùng; đổi là PC kia phát lại ngay.
+static void view_menu(View& v) {
+    int q[4], disp[2];
+    {
+        std::lock_guard g(v.im);
+        std::copy(v.q, v.q + 4, q), std::copy(v.disp, v.disp + 2, disp);
+    }
+    struct Item { std::wstring text; string msg; bool cur; };
+    std::vector<Item> all;
+    HMENU menu = CreatePopupMenu();
+    auto group = [&](const wchar_t* name, const char* k, int cur, const std::vector<std::pair<std::wstring, int>>& items) {
+        HMENU sub = CreatePopupMenu();
+        for (auto& [t, val] : items) {
+            all.push_back({t, string(R"({"t":"quality",")") + k + "\":" + std::to_string(val) + "}", val == cur});
+            AppendMenuW(sub, MF_STRING | (val == cur ? MF_CHECKED : 0), all.size(), t.c_str());
+            if (val == cur) CheckMenuRadioItem(sub, (UINT)all.size(), (UINT)all.size(), (UINT)all.size(), MF_BYCOMMAND);
+        }
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)sub, name);
+    };
+    auto nums = [](const int* a, int n, const wchar_t* unit) {
+        std::vector<std::pair<std::wstring, int>> r;
+        for (int i = 0; i < n; i++) r.push_back({std::to_wstring(a[i]) + unit, a[i]});
+        return r;
+    };
+    group(L"Độ phân giải", "w", q[0], {{L"720p", 1280}, {L"1080p", 1920}, {L"1440p", 2560}, {L"Gốc", 0}});
+    group(L"Khung hình", "fps", q[1], nums(FPS_V, 4, L" khung/s"));
+    group(L"Bitrate", "mbps", q[2], nums(RATE_V, 5, L" Mbps"));
+    if (Player::find(true)) group(L"Mã hoá", "hevc", q[3], {{L"H.264", 0}, {L"HEVC", 1}});
+    if (disp[1] > 1) {
+        std::vector<std::pair<std::wstring, int>> d;
+        for (int i = 0; i < std::min(disp[1], 8); i++) d.push_back({i ? L"Thứ " + std::to_wstring(i + 1) : L"Chính", i});
+        group(L"Màn hình", "disp", disp[0], d);
+    }
+    RECT r;
+    GetWindowRect(GetDlgItem(v.hwnd, ID_VQUAL), &r);
+    UINT c = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, r.left, r.bottom + 4, 0, v.hwnd, nullptr);
+    DestroyMenu(menu);
+    if (c && c <= all.size()) v.say(all[c - 1].msg);
+}
+static void pc_connect(Pc pc, const wchar_t* err = nullptr);
+static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    auto keep = g_view;  // giữ sống tới hết hàm, kể cả khi cửa sổ bị đóng ở giữa
+    View* v = keep.get();
+    if (!v || v->hwnd != h) return DefWindowProcW(h, msg, wp, lp);
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT:
+        buffered_paint(h, [v](HDC m, RECT cr) {
+            RECT r = cr;
+            if (v->bar) r.top = VS(*v, VIEW_BAR);
+            FillRect(m, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            std::lock_guard g(v->im);
+            center_note(m, r, v->status);
+        });
+        return 0;
+    case WM_DRAWITEM: draw_item((DRAWITEMSTRUCT*)lp); return TRUE;
+    case WM_CTLCOLORSTATIC:
+        if (LRESULT r = ctl_color(wp, lp)) return r;
+        break;
+    case WM_SIZE: view_layout(*v); return 0;
+    case WM_MOVE: view_clip(*v); return 0;
+    case WM_SETFOCUS: SetFocus(v->video); return 0;
+    case WM_GETMINMAXINFO: ((MINMAXINFO*)lp)->ptMinTrackSize = {VS(*v, 520), VS(*v, 240)}; return 0;
+    case WM_TIMER: {
+        v->say(R"({"t":"ping","c":)" + std::to_string(GetTickCount64()) + "}");
+        uint64_t f = v->frames, b = v->bytes;
+        std::wstring s;
+        if (v->live) {
+            std::lock_guard g(v->im);
+            wchar_t mb[16];
+            swprintf(mb, 16, L"%.1f", (b - v->pb) * 8 / 1e6);
+            s = std::to_wstring(f - v->pf) + L" khung/s  ·  " + std::to_wstring(v->ping) + L" ms  ·  " + mb + L" Mbps";
+            if (v->vw) s += L"  ·  " + std::to_wstring(v->vw) + L"×" + std::to_wstring(v->vh);
+        }
+        v->pf = f, v->pb = b;
+        set_text(v->info, s);
+        return 0;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case ID_VROT: view_rotate(*v); break;
+        case ID_VFULL: view_full(*v, !v->full); break;
+        case ID_VGAME: view_game(*v, !v->game); break;
+        case ID_VQUAL: if (v->live) view_menu(*v); break;
+        case ID_VCLOSE: DestroyWindow(h); return 0;
+        }
+        if (GetForegroundWindow() == h) SetFocus(v->video);  // bấm nút xong trả bàn phím về cho hình
+        return 0;
+    case WM_APP_VIEW:
+        if (wp == VM_OPEN) {  // mỗi lần nối dùng cửa sổ hình mới: một cửa sổ chỉ gắn được một swap chain
+            HWND old = v->video;
+            HWND x = CreateWindowExW(0, L"RemoteDeskVideo", L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 10, 10, h, nullptr, GetModuleHandleW(nullptr), nullptr);
+            v->play.rot = v->rot;
+            bool ok = v->play.open(x);
+            v->video = x;
+            if (old) DestroyWindow(old);
+            view_layout(*v);
+            return ok;
+        }
+        if (wp == VM_LIVE) {
+            view_title(*v);
+            view_fit(*v);
+            v->play.redraw();
+            ShowWindow(v->video, SW_SHOWNA);
+            if (v->game) view_game(*v, true);  // nối lại: đăng ký chuột cho cửa sổ hình mới
+            if (GetForegroundWindow() == h) SetFocus(v->video);
+            SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);  // xem phim, họp: màn hình máy này không tự tắt
+            return 0;
+        }
+        if (wp == VM_LOST || wp == VM_END) {
+            if (v->video) ShowWindow(v->video, SW_HIDE);
+            view_clip(*v);
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+        if (wp == VM_LOST) view_status(*v, L"Mất kết nối, đang nối lại…");
+        if (wp == VM_END && (lp == VE_LOGIN || lp == VE_CERT)) {
+            Pc pc = v->snap();
+            std::wstring who = v->who();
+            DestroyWindow(h);
+            if (lp == VE_LOGIN) pc_connect(pc, L"Sai tên hoặc mật khẩu, hoặc PC kia đã đổi tài khoản.");
+            else if (MessageBoxW(g_hwnd, (L"Chứng chỉ của " + who + L" khác lần trước. Thường do cài lại Remote Desk trên PC đó.\n\nChỉ đồng ý nếu đúng là bạn "
+                                          L"vừa cài lại; nếu không, có thể có máy giả mạo để lấy mật khẩu.\n\nTin chứng chỉ mới và đăng nhập lại?").c_str(),
+                                 L"Chứng chỉ đã đổi", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES)
+                pc.cert.clear(), pc.token.clear(), pc_connect(pc);
+        }
+        return 0;
+    case WM_DESTROY:
+        v->stop = true;
+        if (v->hook) UnhookWindowsHookEx(v->hook), v->hook = nullptr;
+        if (v->game) view_game(*v, false);
+        ClipCursor(nullptr);
+        SetThreadExecutionState(ES_CONTINUOUS);
+        {
+            std::lock_guard g(v->sm);
+            if (v->s != INVALID_SOCKET) shutdown(v->s, SD_BOTH);  // luồng mạng đang chờ đọc: cho nó thoát
+        }
+        std::erase_if(g_ctls, [h](const Ctl& c) { return c.parent == h; });
+        g_view.reset();
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+static void view_open(const Pc& pc, const string& pass) {
+    if (g_view) DestroyWindow(g_view->hwnd);
+    HINSTANCE hi = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc{sizeof wc};
+    if (!GetClassInfoExW(hi, L"RemoteDeskView", &wc)) {
+        for (auto [name, proc] : {std::pair{L"RemoteDeskView", &view_proc}, std::pair{L"RemoteDeskVideo", &video_proc}}) {
+            wc = {sizeof wc};
+            wc.lpfnWndProc = proc, wc.hInstance = hi, wc.lpszClassName = name;
+            wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1)), wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
+            RegisterClassExW(&wc);
+        }
+    }
+    RECT o;
+    GetWindowRect(g_hwnd, &o);  // cùng màn hình với cửa sổ chính
+    auto v = std::make_shared<View>();
+    v->pc = pc, v->pass = pass, v->rot = pc.rot;
+    g_view = v;
+    std::wstring title = L"Đang kết nối tới " + v->who();
+    int w = S(960), hh = S(600);
+    HWND h = v->hwnd = CreateWindowExW(0, L"RemoteDeskView", title.c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, (o.left + o.right - w) / 2,
+                                       std::max(0, (int)(o.top + o.bottom - hh) / 2), w, hh, nullptr, nullptr, hi, nullptr);
+    if (!h) return g_view.reset();
+    ctl(L"BUTTON", L"Xoay", BS_OWNERDRAW, 10, 8, 68, 32, ID_VROT, F_SMALL, R_INK, R_CANVAS, h);
+    v->b_full = ctl(L"BUTTON", L"Toàn màn hình", BS_OWNERDRAW, 86, 8, 118, 32, ID_VFULL, F_SMALL, R_INK, R_CANVAS, h);
+    v->b_game = ctl(L"BUTTON", L"Chuột: thường", BS_OWNERDRAW, 212, 8, 118, 32, ID_VGAME, F_SMALL, R_INK, R_CANVAS, h);
+    ctl(L"BUTTON", L"Chất lượng", BS_OWNERDRAW, 338, 8, 100, 32, ID_VQUAL, F_SMALL, R_INK, R_CANVAS, h);
+    ctl(L"BUTTON", L"Ngắt", BS_OWNERDRAW, 446, 8, 62, 32, ID_VCLOSE, F_SMALL, R_INK, R_CANVAS, h);
+    v->info = label(L"", 522, 15, 420, 18, F_CAPTION, R_SLATE, R_CANVAS, SS_LEFT | SS_ENDELLIPSIS, h);
+    layout();
+    apply_theme();
+    SetTimer(h, 1, 1000, nullptr);
+    ShowWindow(h, g_test ? SW_SHOWNOACTIVATE : SW_SHOW);
+    std::thread(view_thread, v).detach();
+}
+
+// ---- Hộp đăng nhập PC khác ----
+static bool g_pc_go;
+static Pc g_pc_new;
+static string g_pc_pass;
+static void pc_save(HWND dlg) {
+    string a = addr_norm(edit_text(g_dlg_edits[0])), u = trim(edit_text(g_dlg_edits[1])), p = edit_text(g_dlg_edits[2]);
+    const wchar_t* err = a.empty()              ? L"Nhập địa chỉ PC kia, ví dụ 192.168.1.5 (xem ở trang Tổng quan trên PC đó)."
+                         : is_self(a)           ? L"Đây là chính máy này."
+                         : u.empty() || p.empty() ? L"Nhập tên và mật khẩu của tài khoản tạo trên PC kia."
+                                                : nullptr;
+    if (err) return (void)SetWindowTextW(h_dlgerr, err);
+    if (Pc t{"", a}; !same_pc(t, g_pc_new)) g_pc_new = t;  // gõ địa chỉ khác: là PC khác, bỏ chứng chỉ đã ghim của PC cũ
+    g_pc_new.user = u, g_pc_pass = p, g_pc_go = true;
+    DestroyWindow(dlg);
+}
+static void pc_connect(Pc pc, const wchar_t* err) {  // có khoá thiết bị thì vào thẳng, chưa có thì hỏi tài khoản của PC kia
+    if (g_dlg) return;
+    if (!pc.token.empty() && !err) return view_open(pc, "");
+    g_pc_go = false, g_pc_new = pc;
+    open_dialog(L"RemoteDeskAccount", dlg_proc, L"Điều khiển PC khác", DLG_W, DLG_H + 16);
+    g_dlg_save = pc_save;
+    label(L"Điều khiển PC khác", 28, 22, 304, 44, F_HEAD, R_INK, R_CANVAS, SS_LEFT, g_dlg);
+    label(L"Dùng tài khoản Remote Desk tạo trên PC kia. Chỉ cần nhập lần đầu, mật khẩu không được lưu.",
+          28, 70, 304, 38, F_SMALL, R_SLATE, R_CANVAS, SS_LEFT, g_dlg);
+    const wchar_t* names[] = {L"Địa chỉ PC (IP hoặc tên miền)", L"Tên đăng nhập trên PC kia", L"Mật khẩu"};
+    auto to = pc_targets(pc);
+    const string val[] = {to.empty() ? "" : to[0], pc.user, ""};
+    int focus = -1;
+    for (int i = 0; i < 3; i++) {
+        int y = 118 + i * 70;
+        label(names[i], 28, y, 304, 18, F_SMALL, R_SLATE, R_CANVAS, SS_LEFT, g_dlg);
+        g_dlg_edits.push_back(ctl(L"EDIT", wide(val[i]).c_str(), WS_TABSTOP | ES_AUTOHSCROLL | (i == 2 ? ES_PASSWORD : 0), 44, y + 30, 272, 22,
+                                  ID_ACC_EDIT + i, F_BODY, R_INK, R_CANVAS, g_dlg));
+        SendMessageW(g_dlg_edits.back(), EM_LIMITTEXT, i == 2 ? 256 : 253, 0);
+        if (focus < 0 && val[i].empty()) focus = i;
+    }
+    h_dlgerr = label(err ? err : L"", 28, 326, 304, 36, F_SMALL, R_ORANGE, R_CANVAS, SS_LEFT, g_dlg);
+    ctl(L"BUTTON", L"Huỷ", WS_TABSTOP | BS_OWNERDRAW, 152, 370, 84, 34, ID_ACC_CANCEL, F_SMALL, R_INK, R_CANVAS, g_dlg);
+    ctl(L"BUTTON", L"Kết nối", WS_TABSTOP | BS_OWNERDRAW, 246, 370, 86, 34, ID_ACC_SAVE, F_SMALL, R_BLUE, R_CANVAS, g_dlg);
+    run_modal(g_dlg_edits[focus]);
+    if (g_pc_go) view_open(g_pc_new, g_pc_pass);  // mở sau khi hộp đóng hẳn, để cửa sổ điều khiển nằm trên cùng
+    SecureZeroMemory(g_pc_pass.data(), g_pc_pass.size());
+    g_pc_pass.clear();
+}
+
+// ---- Trang Điều khiển PC khác: PC đã lưu trước, rồi PC thấy trong mạng ----
+constexpr int PC_ROWS = 5;  // shortcut: hiện tối đa 5 PC; nhiều hơn thì cần danh sách cuộn
+struct PcRow { Pc pc; bool saved; int up; };  // up: 1 đang bật, 0 không thấy, -1 đang kiểm tra
+static std::vector<PcRow> g_pcrows;  // các hàng đang hiện, của luồng giao diện
+static HWND h_pcname[PC_ROWS], h_pcsub[PC_ROWS], h_pcgo[PC_ROWS], h_pcdel[PC_ROWS];
+static std::map<string, int> g_pcup;  // danh sách địa chỉ -> up (g_pcmu)
+static void pc_probe_loop() {  // mở thử cổng từng PC đã lưu mỗi 10 giây, chỉ khi đang xem trang này
+    for (auto next = Clock::now();; Sleep(300)) {
+        if (g_page != PG_PC || !IsWindowVisible(g_hwnd) || IsIconic(g_hwnd) || Clock::now() < next) continue;
+        std::vector<Pc> all;
+        {
+            std::lock_guard g(g_pcmu);
+            all = g_pcs;
+        }
+        for (auto& p : all) {
+            string used;
+            SOCKET s = connect_any(pc_targets(p), used, 2000);
+            if (s != INVALID_SOCKET) closesocket(s);
+            std::lock_guard g(g_pcmu);
+            g_pcup[p.addrs] = s != INVALID_SOCKET;
+        }
+        next = Clock::now() + std::chrono::seconds(10);
+    }
+}
+static void refresh_pcs() {
+    std::vector<PcRow> rows;
+    {
+        std::lock_guard g(g_pcmu);
+        for (auto& p : g_pcs) rows.push_back({p, true, g_lan.count(p.name) ? 1 : g_pcup.count(p.addrs) ? g_pcup[p.addrs] : -1});
+        for (auto& [n, a] : g_lan) {
+            Pc p{n, a};
+            if (std::none_of(g_pcs.begin(), g_pcs.end(), [&](auto& x) { return same_pc(x, p); })) rows.push_back({p, false, 1});
+        }
+    }
+    if (rows.size() > PC_ROWS) rows.resize(PC_ROWS);
+    g_pcrows = rows;
+    for (int i = 0; i < PC_ROWS; i++) {
+        bool on = i < (int)rows.size(), hint = rows.empty() && !i;
+        set_off(h_pcname[i], !on && !hint), set_off(h_pcsub[i], !on && !hint), set_off(h_pcgo[i], !on), set_off(h_pcdel[i], !on || !rows[i].saved);
+        if (hint) set_text(h_pcname[i], L"Chưa thấy PC nào"), set_text(h_pcsub[i], L"Mở Remote Desk trên PC kia, hoặc bấm \"Thêm bằng địa chỉ\"");
+        if (!on) continue;
+        auto& r = rows[i];
+        string a = split(r.pc.addrs, ',')[0];
+        if (a.ends_with(":8443")) a.resize(a.size() - 5);
+        set_text(h_pcname[i], wide(r.pc.name.empty() ? a : r.pc.name));
+        set_text(h_pcsub[i], (r.up == 1 ? L"●  Đang bật  ·  " : r.up == 0 ? L"○  Không thấy  ·  " : L"○  Đang kiểm tra…  ·  ") + wide(a) +
+                                 (r.saved ? L"" : L"  ·  chưa đăng nhập"));
+        Role c = r.up == 1 ? R_GREEN : R_SLATE;
+        for (auto& x : g_ctls) if (x.h == h_pcsub[i] && x.fg != c) x.fg = c, InvalidateRect(x.h, nullptr, TRUE);
+    }
+    int n = std::max<int>(1, (int)rows.size());
+    for (auto& c : g_cards)
+        if (c.page == PG_PC && c.rows != n) c.rows = n, c.r.bottom = c.r.top + 56 * n, InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
 // ---- Hộp mã QR ghép iPhone ----
 constexpr int PAIR_H = 500, QR_X = 60, QR_Y = 128, QR_BOX = 240;
 static Qr g_qr;
@@ -4301,6 +5397,19 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (LOWORD(wp) == ID_KICK) {
             std::lock_guard g(g_cmu);
             if (g_current) g_current->kick(4001, "PC đã ngắt kết nối");
+        } else if (LOWORD(wp) == ID_PCADD) {
+            pc_connect({});
+        } else if (LOWORD(wp) >= ID_PCGO && LOWORD(wp) < ID_PCGO + (int)g_pcrows.size()) {
+            pc_connect(g_pcrows[LOWORD(wp) - ID_PCGO].pc);
+        } else if (LOWORD(wp) >= ID_PCDEL && LOWORD(wp) < ID_PCDEL + (int)g_pcrows.size()) {
+            Pc p = g_pcrows[LOWORD(wp) - ID_PCDEL].pc;
+            if (MessageBoxW(h, L"Lần sau điều khiển PC này phải đăng nhập lại.", L"Quên PC này?", MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
+            {
+                std::lock_guard g(g_pcmu);
+                std::erase_if(g_pcs, [&](auto& x) { return same_pc(x, p); });
+                save_pcs();
+            }
+            refresh_pcs();
         } else if (LOWORD(wp) >= ID_NAV && LOWORD(wp) < ID_NAV + PG_COUNT) {
             show_page(LOWORD(wp) - ID_NAV);
         } else if (LOWORD(wp) >= ID_SEG && LOWORD(wp) < ID_NAV && HIWORD(wp) == BN_CLICKED) {
@@ -4364,7 +5473,7 @@ static void run_ui() {
                              nullptr, nullptr, hi, nullptr);
     RECT rc{0, 0, S(WIN_W), S(WIN_H)};
     AdjustWindowRectExForDpi(&rc, style, FALSE, 0, GetDpiForWindow(g_hwnd));
-    SetWindowPos(g_hwnd, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER);
+    SetWindowPos(g_hwnd, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     sync_sel();
 
     // Thanh bên: tên app, các trang, nút cập nhật khi có bản mới, trạng thái ở chân
@@ -4397,6 +5506,20 @@ static void run_ui() {
     label(L"Thiết bị đã đăng nhập", X0 + 20, 330, 360, 20, F_BODY, R_INK, R_CARD);
     h_devs = label(L"", X0 + 20, 352, 360, 18, F_CAPTION, R_SLATE, R_CARD, SS_LEFT | SS_ENDELLIPSIS);
     h_forget = ctl(L"BUTTON", L"Đăng xuất hết", WS_TABSTOP | BS_OWNERDRAW, BTN_X, 334, 136, 32, ID_FORGET, F_SMALL, R_INK, R_CARD);
+
+    g_mkpage = PG_PC;
+    page_title(L"Điều khiển PC khác", L"Mở Remote Desk trên PC kia; cùng mạng thì PC đó tự hiện ở đây.");
+    card({X0, 96, X1, 152});
+    for (int i = 0; i < PC_ROWS; i++) {
+        int y = 96 + i * 56;
+        h_pcname[i] = label(L"", X0 + 20, y + 8, 340, 20, F_BODY, R_INK, R_CARD, SS_LEFT | SS_ENDELLIPSIS);
+        h_pcsub[i] = label(L"", X0 + 20, y + 30, 340, 18, F_CAPTION, R_SLATE, R_CARD, SS_LEFT | SS_ENDELLIPSIS);
+        h_pcdel[i] = ctl(L"BUTTON", L"Quên", WS_TABSTOP | BS_OWNERDRAW, X1 - 20 - 92 - 8 - 66, y + 12, 66, 32, ID_PCDEL + i, F_SMALL, R_INK, R_CARD);
+        h_pcgo[i] = ctl(L"BUTTON", L"Kết nối", WS_TABSTOP | BS_OWNERDRAW, X1 - 20 - 92, y + 12, 92, 32, ID_PCGO + i, F_SMALL, R_BLUE, R_CARD);
+    }
+    ctl(L"BUTTON", L"Thêm bằng địa chỉ…", WS_TABSTOP | BS_OWNERDRAW, X1 - 160, 24, 160, 32, ID_PCADD, F_SMALL, R_INK, R_CANVAS);
+    label(L"Trong cửa sổ điều khiển, giữ Ctrl + Alt + Shift rồi bấm R: xoay, F: toàn màn hình, M: chuột game, Q: ngắt.",
+          X0 + 4, 390, X1 - X0 - 8, 36, F_CAPTION, R_SLATE, R_CANVAS);
 
     g_mkpage = PG_QUALITY;
     page_title(L"Chất lượng hình", L"Đổi là thiết bị thấy ngay, không phải kết nối lại.");
@@ -4466,7 +5589,10 @@ static void run_ui() {
     refresh_status();
     SetTimer(g_hwnd, 1, 1000, nullptr);
     DragAcceptFiles(g_hwnd, TRUE);
-    ShowWindow(g_hwnd, SW_SHOW);
+    std::thread(pc_probe_loop).detach();
+    if (g_test) SetWindowPos(g_hwnd, nullptr, GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 2000, 100, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(g_hwnd, g_test ? SW_SHOWNOACTIVATE : SW_SHOW);
     if (!has_account()) account_dialog();  // lần đầu chạy: tạo tài khoản ngay
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0)
@@ -4833,6 +5959,93 @@ static int self_test() {
         udp_shards(8, string(500000, 'y'), sh);  // khung khoá lớn: 3 khối (200 + 200 + 17 mảnh dữ liệu)
         CHECK(sh.size() == 240 + 240 + 21 && sh[480][8] == 2 && sh[480][9] == 3 && sh[480][11] == 17 && sh[480][12] == 4);
     }
+    // Điều khiển PC khác: tên phím đi rồi về phải ra đúng phím cũ, xoay toạ độ, địa chỉ, danh sách PC đã lưu, hàng đợi gửi
+    for (UINT vk : {8u, 9u, 13u, 27u, 32u, 37u, 46u, 91u, 160u, 163u, 164u, 186u, 222u, 65u, 90u, 48u, 57u, 112u, 135u, 96u, 107u, 111u, 144u, 145u}) {
+        in.clear();
+        CHECK(combo(key_name(vk), true, in) && in.size() == 1 && in[0].ki.wVk == vk);
+    }
+    in.clear();
+    CHECK(!combo("VK1", true, in) && !combo("VK999", true, in) && combo("X2MB", true, in) && in[0].mi.mouseData == XBUTTON2);
+    {
+        const double seen[4][2] = {{-.5, -.5}, {.5, -.5}, {.5, .5}, {-.5, .5}};  // góc trên trái của PC kia hiện ở đâu khi xoay 0, 90, 180, 270
+        for (int r = 0; r < 4; r++) {
+            double x = seen[r][0], y = seen[r][1];
+            unrotate(x, y, r);
+            CHECK(x == -.5 && y == -.5);
+        }
+        CHECK(addr_norm(" https://192.168.1.5:8443/ ") == "192.168.1.5:8443" && addr_norm("nha.duckdns.org") == "nha.duckdns.org:8443" &&
+              addr_norm("a b").empty() && addr_norm("nhà.vn").empty() && addr_norm("x:99999").empty() && addr_norm(":8443").empty() && addr_norm("").empty());
+        CHECK(jlist(R"({"addrs":["1.2.3.4:8443","h:1"],"x":["z"]})", "addrs") == std::vector<string>({"1.2.3.4:8443", "h:1"}) && jlist("{}", "addrs").empty());
+        CHECK(same_pc({"PC-A", "1.1.1.1:1"}, {"pc-a", "2.2.2.2:2"}) && !same_pc({"A", "1.1.1.1:1"}, {"B", "1.1.1.1:1"}) &&
+              same_pc({"", "1.1.1.1:1"}, {"B", "9.9.9.9:1,1.1.1.1:1"}) && !same_pc({"", "1.1.1.1:1"}, {}));
+        wchar_t tmp[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmp);
+        std::wstring dir = g_dir;
+        g_dir = std::wstring(tmp) + L"rd_selftest_pcs";
+        CreateDirectoryW(g_dir.c_str(), nullptr);
+        for (int i = 0; i < PC_MAX + 2; i++) remember_pc({"PC " + std::to_string(i), "10.0.0." + std::to_string(i) + ":8443", "vũ", "c", string(64, 'k'), i & 3});
+        remember_pc({"pc 5", "10.0.0.99:8443", "vũ", "c", "k2", 1});
+        string raw = read_file(ini_path());
+        load_pcs();
+        CHECK(g_pcs.size() == PC_MAX && g_pcs[0].name == "pc 5" && g_pcs[0].addrs == "10.0.0.99:8443" && g_pcs[0].user == "vũ" && g_pcs[0].token == "k2" &&
+              g_pcs[0].rot == 1 && g_pcs[1].name == "PC 11" && raw.find("kkkk") == string::npos);
+        g_pcs.clear();
+        DeleteFileW(ini_path().c_str());
+        RemoveDirectoryW(g_dir.c_str());
+        g_dir = dir;
+        View v;
+        v.push('m', 1, 1);
+        CHECK(v.out.empty());  // chưa vào phiên: không gửi gì
+        v.live = true;
+        v.push('m', .1, .1), v.push('m', .25, .5), v.key("LMB", true), v.push('m', .3, .3), v.push('r', 3, -4), v.push('r', 2, 1), v.push('w', 0, 120);
+        string all;
+        for (auto& o : v.out) all += View::json(o);
+        CHECK(all == R"({"t":"m","x":0.25000,"y":0.50000}{"t":"k","keys":"LMB","d":1}{"t":"m","x":0.30000,"y":0.30000}{"t":"r","dx":5,"dy":-3}{"t":"w","dx":0,"dy":120})");
+    }
+    {  // hình thật đi hết đường: mã hoá -> giải mã bằng GPU -> xoay; 4 góc 4 màu phải nằm đúng chỗ và đúng màu
+        Encoder e;
+        Player p;
+        const int W = 640, H = 360, OW = 400, OH = 300;
+        const uint32_t col[4] = {0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00};  // trên trái đỏ, trên phải lục, dưới trái lam, dưới phải vàng
+        std::vector<uint8_t> px((size_t)W * H * 4), nv((size_t)W * H * 3 / 2);
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) ((uint32_t*)px.data())[y * W + x] = col[(y >= H / 2) * 2 + (x >= W / 2)];
+        bgra_to_nv12(px.data(), W, H, nv.data(), W, H);
+        if (!p.open(nullptr) || !Player::find(false)) printf("giải mã GPU: máy này không có, bỏ qua\n");
+        else {
+            std::vector<string> o;
+            CHECK(e.init(W, H, 30, 8));
+            for (int i = 1; i <= 4; i++) CHECK(e.encode(nv.data(), i, i == 1, o));
+            e.drain(o, 500);
+            for (size_t i = 0; i < o.size(); i++) CHECK(p.feed(o[i].data(), o[i].size(), false, i * 333333));
+            CHECK(p.last && p.crop.right - p.crop.left == W && p.crop.bottom - p.crop.top == H);
+            D3D11_TEXTURE2D_DESC td{(UINT)OW, (UINT)OH, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+            ComPtr<ID3D11Texture2D> rt, st;
+            CHECK(SUCCEEDED(p.dev->CreateTexture2D(&td, nullptr, &rt)));
+            td.Usage = D3D11_USAGE_STAGING, td.BindFlags = 0, td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            CHECK(SUCCEEDED(p.dev->CreateTexture2D(&td, nullptr, &st)));
+            const int at[4][4] = {{0, 1, 2, 3}, {2, 0, 3, 1}, {3, 2, 1, 0}, {1, 3, 0, 2}};  // màu ở 4 góc nhìn thấy khi xoay 0, 90, 180, 270
+            for (p.rot = 0; p.rot < 4; p.rot++) {
+                CHECK(p.draw(rt.Get(), OW, OH));
+                p.ctx->CopyResource(st.Get(), rt.Get());
+                D3D11_MAPPED_SUBRESOURCE m;
+                CHECK(SUCCEEDED(p.ctx->Map(st.Get(), 0, D3D11_MAP_READ, 0, &m)));
+                RECT d = p.shown(OW, OH);
+                CHECK(p.rot & 1 ? d.top == 0 && d.right - d.left == 169 : d.left == 0 && d.bottom - d.top == 225);
+                bool ok = true;
+                for (int k = 0; k < 4; k++) {
+                    int x = k & 1 ? d.right - 20 : d.left + 20, y = k & 2 ? d.bottom - 20 : d.top + 20;
+                    uint32_t c = ((uint32_t*)((uint8_t*)m.pData + y * m.RowPitch))[x], w = col[at[p.rot][k]];
+                    for (int b = 0; b < 24; b += 8) ok &= abs((int)(c >> b & 255) - (int)(w >> b & 255)) < 40;
+                }
+                ok &= (((uint32_t*)m.pData)[1] & 0xFFFFFF) == 0;  // viền ngoài hình là màu đen
+                p.ctx->Unmap(st.Get(), 0);
+                CHECK(ok);
+            }
+            p.rot = 0;
+            printf("giải mã GPU + xoay: 4 chiều đúng màu\n");
+        }
+    }
     // Chụp màn hình (chỉ đọc)
     Capture cap;
     CHECK(cap.init());
@@ -4849,6 +6062,60 @@ static int self_test() {
     CHECK(c && created && cert_ok(c, {"10.1.2.3"}) && !cert_ok(c, {"10.9.9.9"}));
     PCCERT_CONTEXT c2 = ensure_cert(L"RemoteDesk Selftest", {"127.0.0.1"}, created);
     CHECK(c2 && !created);
+    {  // nối TLS + WebSocket hai đầu trong cùng tiến trình: ghim đúng chứng chỉ, tin hai chiều, khung hình lớn, mã đóng
+        CHECK(tls_cred(g_cred, c) && tls_cred(g_ccred, nullptr));
+        SOCKET l = listen_on(0, true);
+        sockaddr_in a{};
+        int n = sizeof a;
+        getsockname(l, (sockaddr*)&a, &n);
+        string got;
+        std::thread srv([&] {
+            SOCKET s = accept(l, nullptr, nullptr);
+            {
+                Tls t(s);
+                int op;
+                if (t.handshake() && ws_read(t, op, got)) ws_send(t, 2, string(3000000, 'v')), ws_send(t, 8, string("\x0f\xa1", 2) + "bye");
+                ws_read(t, op, got);  // chờ phía kia đọc hết rồi mới đóng
+            }
+            closesocket(s);
+        });
+        string used, m, hash;
+        bool ok = false;
+        SOCKET s = connect_any({"127.0.0.1:1", "127.0.0.1:" + std::to_string(ntohs(a.sin_port))}, used, 2000);
+        {
+            Tls t(s, true);
+            int op = 0;
+            ok = t.handshake() && ws_send(t, 1, "xin chào") && ws_read(t, op, m) && op == 2 && m == string(3000000, 'v') && !ws_read(t, op, m) && op == 8 &&
+                 m == string("\x0f\xa1", 2) + "bye";
+            hash = t.peer_hash();
+            ws_send(t, 1, "xong");
+        }
+        srv.join();
+        closesocket(s), closesocket(l);
+        CHECK(ok && got == "xong" && used.ends_with(std::to_string(ntohs(a.sin_port))));
+        CHECK(hash == sha256_hex(string((const char*)c->pbCertEncoded, c->cbCertEncoded)));
+        // máy lạ ở địa chỉ cũ (sai chứng chỉ đã ghim): phải dừng ngay sau bắt tay, không gửi khoá đăng nhập
+        l = listen_on(0, true), n = sizeof a, got = "chưa";
+        getsockname(l, (sockaddr*)&a, &n);
+        std::thread fake([&] {
+            SOCKET f = accept(l, nullptr, nullptr);
+            {
+                Tls t(f);
+                t.handshake();
+                t.fill();
+                got = t.plain;
+            }
+            closesocket(f);
+        });
+        View v;
+        v.pc = {"PC", "127.0.0.1:" + std::to_string(ntohs(a.sin_port)), "u", string(64, '0'), string(64, 'k')};
+        std::wstring why;
+        int end = view_session(v, why, false);
+        fake.join();
+        closesocket(l);
+        CHECK(end == VE_CERT && got.empty());
+        FreeCredentialsHandle(&g_cred), FreeCredentialsHandle(&g_ccred);
+    }
     delete_cert(c2, L"RemoteDesk Selftest");
     CertFreeCertificateContext(c);
     CHECK(quality_ok(0, 0) && quality_ok(0, 1600) && !quality_ok(0, 100) && !quality_ok(0, 5000));  // chất lượng chỉnh từ iPhone
@@ -4883,6 +6150,8 @@ int main(int argc, char** argv) {
             return self_test();
         }
         if (a == "--port" && i + 1 < argc) g_port = atoi(argv[++i]);
+        if (a == "--test") g_test = true;
+        if (a == "--data" && i + 1 < argc) g_dir = wide(argv[++i]);  // thư mục dữ liệu riêng (bộ thử tự động)
         if (a == "--theme" && i + 1 < argc) g_force_theme = string(argv[++i]) == "dark";
         if (a == "--upnp-check") {  // chỉ hỏi router (không mở cổng): có UPnP không, IP công khai là gì
             HANDLE o = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -4900,6 +6169,7 @@ int main(int argc, char** argv) {
     }
     auto fail = [](const std::wstring& m) { MessageBoxW(nullptr, m.c_str(), L"Remote Desk", MB_ICONERROR); return 1; };
     load_settings();
+    load_pcs();
     g_devfile = g_dir + L"\\remote_devices.txt";
     load_devices();
     bool created;
@@ -4912,7 +6182,7 @@ int main(int argc, char** argv) {
     logf("Đang nghe cổng %d", g_port);
     g_udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);  // đường hình UDP, cùng số cổng
     sockaddr_in ua{};
-    ua.sin_family = AF_INET, ua.sin_port = htons((u_short)g_port);
+    ua.sin_family = AF_INET, ua.sin_port = htons((u_short)g_port), ua.sin_addr.s_addr = htonl(g_test ? INADDR_LOOPBACK : INADDR_ANY);
     if (bind(g_udp, (sockaddr*)&ua, sizeof ua)) {
         closesocket(g_udp), g_udp = INVALID_SOCKET;
         logf("Không mở được cổng UDP %d: hình chỉ đi qua TCP", g_port);
@@ -4923,10 +6193,13 @@ int main(int argc, char** argv) {
     }
     for (auto& ip : reachable_ips())
         logf("%s: https://%s:%d", is_tailscale(ip) ? "Tailscale (ở ngoài)" : "Safari trong mạng nhà", ip.c_str(), g_port);
-    mdns_register();
-    rfb_browse();
-    std::thread(remote_loop).detach();
-    std::thread(update_loop).detach();
+    if (!g_test) {
+        mdns_register();
+        mdns_browse(L"_rfb._tcp.local", rfb_resolved, "Không dò được iPhone (TrollVNC) qua Bonjour; nhập địa chỉ bằng tay");
+        mdns_browse(L"_remotedesk._tcp.local", pc_resolved, "Không dò được PC khác trong mạng; nhập địa chỉ bằng tay");
+        std::thread(remote_loop).detach();
+        std::thread(update_loop).detach();
+    }
     std::thread([l] { for (SOCKET s; (s = accept(l, nullptr, nullptr)) != INVALID_SOCKET;) std::thread(client_thread, s).detach(); }).detach();
     run_ui();
     ExitProcess(0);  // các phiên đang chạy dở: thoát luôn

@@ -31,7 +31,7 @@ def h264_frame():
 
 class FakePC:
     def __init__(self):
-        self.msgs, self.auth, self.disps = [], [], [0, 2]
+        self.msgs, self.auth, self.disps, self.socks = [], [], [0, 2], []
 
     async def start(self, tmp):
         key = ec.generate_private_key(ec.SECP256R1())
@@ -65,13 +65,14 @@ class FakePC:
             await s.send_str('{"t":"badlogin"}')
             await s.close()
             return s
-        await s.send_str(json.dumps({"t": "hello", "addrs": [], "token": "t" * 64, "keymap": None}))
+        await s.send_str(json.dumps({"t": "hello", "name": "PC-THU", "addrs": ["10.9.9.9:8443"], "token": "t" * 64, "keymap": None}))
 
         async def video():
             while not s.closed:
                 await s.send_bytes(self.frame)
                 await asyncio.sleep(0.05)
 
+        self.socks.append(s)  # cho bộ thử tự ngắt từ phía PC
         task = asyncio.create_task(video())
         async for m in s:
             m = json.loads(m.data)
