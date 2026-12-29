@@ -1196,13 +1196,13 @@ struct SideRails: View {
                 Circle().fill([Color.green, .yellow, .red][l.quality]).frame(width: 9, height: 9)
                 stat("\(l.fps)", "khung/s")
                 stat("\(l.ping)", "ms")
+                Spacer(minLength: 0)  // giữa dải là chỗ của tai thỏ, Dynamic Island
                 if session.stats == .full {
                     stat(String(format: "%.1f", l.mbps), "Mbps")
                     Image(systemName: Self.icon(l.network)).font(.system(size: 15)).foregroundStyle(.white.opacity(0.8))
                     if l.network.hasSuffix("UDP") { Text("UDP").font(.text(9, .semibold)).foregroundStyle(.white.opacity(0.6)) }
                 }
             }
-            Spacer(minLength: 0)
         }
         .opacity(1 - session.barFade)
         .allowsHitTesting(false)
@@ -1224,10 +1224,10 @@ struct SideRails: View {
         VStack(spacing: 12) {
             button("slider.horizontal.3", "Mở bảng điều khiển", action: panel)
             button("keyboard", "Bàn phím", action: keyboard)
+            Spacer(minLength: 0)  // xoay máy chiều kia thì Dynamic Island ở bên này
             button(session.keysHidden ? "eye" : "eye.slash", session.keysHidden ? "Hiện nút keymap" : "Ẩn nút keymap") {
                 session.keysHidden.toggle()
             }
-            Spacer(minLength: 0)
         }
         .opacity(1 - session.barFade * 0.7)  // vẫn thấy để bấm
     }

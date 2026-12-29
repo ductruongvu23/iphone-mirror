@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>Remote Desktop</title>
+<title>Remote Desk</title>
 <style>
   /* Token kiểu Apple "white gallery": rãnh mờ rgba(210,210,215,.64), chữ Ink, thẻ trắng bo 28, xanh #0071e3 cho nút chính */
   :root { --track: rgba(210,210,215,.64); --track-ink: rgba(0,0,0,.72); --card: #fff; --ink: #1d1d1f; --slate: #707070;
@@ -31,13 +31,15 @@
   @media (max-width: 440px) { #bar button { padding: 7px; } }  /* điện thoại cầm dọc: đủ chỗ cho mọi nút */
   #hud { position: fixed; left: max(8px, env(safe-area-inset-left)); bottom: 6px; font-size: 12px; letter-spacing: -0.12px;
     color: #f5f5f7; opacity: .7; z-index: 5; pointer-events: none; }
-  .key { position: absolute; transform: translate(-50%, -50%); min-width: 52px; height: 52px; padding: 0 12px;
+  body:not(.live) :is(#bar, #keys) { display: none; }  /* chưa vào được PC thì chưa có gì để bấm */
+  /* các nút xếp cách nhau 12% chiều cao: màn thấp (điện thoại ngang) thì nút nhỏ lại cho khỏi đè nhau */
+  .key { position: absolute; transform: translate(-50%, -50%); min-width: min(52px, 11dvh); height: min(52px, 11dvh); padding: 0 12px;
     border-radius: 9999px; display: flex; align-items: center; justify-content: center; font-weight: 600; z-index: 3;
     opacity: .85; }
   .key.down { background: var(--pill); color: #fff; opacity: 1; }
   body.edit .key { outline: 2px solid var(--edit); opacity: 1; }
   #help { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; z-index: 9; padding: 16px; }
-  #help > div { max-width: 420px; padding: 28px; border-radius: 28px; line-height: 1.47; font-size: 17px; letter-spacing: -0.374px;
+  #help > div { max-width: 420px; max-height: 100%; overflow: auto; touch-action: pan-y; padding: 28px; border-radius: 28px; line-height: 1.47; font-size: 17px; letter-spacing: -0.374px;
     background: var(--card); color: var(--ink); backdrop-filter: none; -webkit-backdrop-filter: none; }
   #help a { color: var(--link); text-decoration: none; }
   #help input { display: block; width: 100%; margin-top: 12px; padding: 10px 20px; border: 1px solid #86868b; border-radius: 980px;
@@ -49,6 +51,7 @@
   #help .err { color: #b64400; font-size: 14px; margin-top: 8px; }
   #help button { color: #fff; background: var(--pill); border: 0; padding: 8px 16px; border-radius: 9999px;
     display: inline-block; margin-top: 12px; font: inherit; font-size: 14px; }
+  @media (max-height: 480px) { #help > div { padding: 16px 24px; } #help label { margin-top: 6px; } }  /* điện thoại ngang: đủ chỗ cho cả bảng */
   #kbd { position: fixed; left: -100px; top: 0; width: 10px; height: 10px; opacity: 0; }
 </style>
 </head>
@@ -198,12 +201,13 @@ function connect() {
     if (m.t === 'badlogin') { store.set('token', ''); cred = null; showLogin('Sai tên đăng nhập hoặc mật khẩu.'); }
     if (m.t === 'noaccount') help('PC chưa có tài khoản. Mở Remote Desk trên PC và bấm "Tạo tài khoản".<br><button onclick="location.reload()">Thử lại</button>');
     if (m.t === 'locked') help('Nhập sai quá nhiều lần nên PC tạm khoá. Thử lại sau vài phút.');
-    if (m.t === 'hello') { if (m.token) store.set('token', m.token); cred = null; help(''); needKey = true; if (m.keymap) { keymap = m.keymap; renderKeys(); } }
+    if (m.t === 'hello') { if (m.token) store.set('token', m.token); cred = null; help(''); document.body.classList.add('live'); needKey = true; if (m.keymap) { keymap = m.keymap; renderKeys(); } }
     if (m.t === 'clip') { clip = m.s; navigator.clipboard?.writeText(m.s).catch(() => {}); }  // vừa chép chữ trên PC kia
     if (m.t === 'pong') { rtt = performance.now() - m.c; enc = `${m.enc} ${m.size[0]}×${m.size[1]}`; q = m.q; disp = m.disp || disp; }
   };
   ws.onclose = e => {
     if (dec && dec.state !== 'closed') dec.close(); dec = null;
+    document.body.classList.remove('live');
     if (bye) return;
     const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
     if (!opened) help('Không kết nối được tới PC. Kiểm tra Remote Desk trên PC đang mở và cùng mạng.<br>' + (ios ? `Lần đầu cần cài chứng chỉ của PC:<br>
@@ -217,7 +221,7 @@ function connect() {
 }
 setInterval(() => {
   send({ t: 'ping', c: performance.now() });
-  $('#hud').textContent = ws && ws.readyState === 1 ? `${frames} fps · ${rtt.toFixed(0)} ms · ${enc}` : '';
+  $('#hud').textContent = enc && ws && ws.readyState === 1 ? `${frames} khung/s · ${rtt.toFixed(0)} ms · ${enc}` : '';
   frames = 0;
 }, 1000);
 

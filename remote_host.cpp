@@ -3934,6 +3934,7 @@ static void layout() {
 
 // Chuột vào/ra nút tự vẽ: vẽ lại để nút sáng lên như nút của Windows 11.
 static LRESULT CALLBACK hover_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_ERASEBKGND) return 1;  // draw_item tô kín cả nút; để Windows xoá nền trước thì nháy ô xám sáng
     if (msg == WM_MOUSEMOVE && g_hot != h) {
         if (g_hot) InvalidateRect(g_hot, nullptr, FALSE);
         g_hot = h;
@@ -6042,7 +6043,8 @@ static void run_ui() {
     wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1)), wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
     RegisterClassExW(&wc);
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Remote Desk", style, CW_USEDEFAULT, CW_USEDEFAULT, 100, 100,
+    // WS_EX_COMPOSITED: vẽ xong cả cửa sổ rồi mới đưa lên màn, không thì mỗi lần đổi trang bản tối nháy ô trắng
+    g_hwnd = CreateWindowExW(WS_EX_COMPOSITED, wc.lpszClassName, L"Remote Desk", style, CW_USEDEFAULT, CW_USEDEFAULT, 100, 100,
                              nullptr, nullptr, hi, nullptr);
     RECT rc{0, 0, S(WIN_W), S(WIN_H)};
     AdjustWindowRectExForDpi(&rc, style, FALSE, 0, GetDpiForWindow(g_hwnd));
