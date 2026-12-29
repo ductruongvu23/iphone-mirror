@@ -38,6 +38,8 @@ def h264_frame(order="RGBY"):
 class FakePC:
     def __init__(self):
         self.msgs, self.auth, self.disps, self.socks, self.uploads = [], [], [0, 2], [], {}
+        self.wall, self.asked = io.BytesIO(), 0  # hình nền một màu; số lần được hỏi
+        Image.new("RGB", (1280, 720), (40, 160, 90)).save(self.wall, "JPEG", quality=95)
         self.udp, self.hold = None, False  # đường hình UDP (xem UdpPC trong pc_view_test.py); hold: tạm không gửi hình
 
     async def start(self, tmp):
@@ -59,6 +61,7 @@ class FakePC:
         app.router.add_get("/ws", self.ws)
         app.router.add_post("/upload", self.upload)
         app.router.add_get("/file", self.file)
+        app.router.add_get("/art", self.art)
         self.runner = web.AppRunner(app, shutdown_timeout=0.1)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0, ssl_context=ctx)
@@ -73,6 +76,11 @@ class FakePC:
     async def file(self, req):
         ok = req.headers["X-Token"] == "t" * 64 and req.query["id"] == "ma-file"
         return web.Response(body=b"noi dung " * 200000) if ok else web.Response(status=404)
+
+    async def art(self, req):
+        assert req.headers["X-Token"] == "t" * 64
+        self.asked += 1
+        return web.Response(body=self.wall.getvalue(), content_type="image/jpeg") if req.query["id"] == "wall" else web.Response(status=404)
 
     async def ws(self, req):
         s = web.WebSocketResponse()

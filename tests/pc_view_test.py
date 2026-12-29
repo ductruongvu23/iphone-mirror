@@ -1,13 +1,14 @@
-"""Thử cửa sổ "Điều khiển PC khác" của remote_host.exe với PC giả của web_client_test.py.
+"""Thử app PC (remote_host.exe) điều khiển PC khác, với PC giả của web_client_test.py.
 
 Mọi cửa sổ nằm trên một desktop Windows riêng, ẩn (xem hidden), nên không hiện gì và không giành focus của người đang dùng máy.
 App chạy với --test: chỉ nghe 127.0.0.1, không quảng bá, không đụng clipboard, tay cầm, loa thật. Chuột phím giả bằng PostMessage
 thẳng vào cửa sổ đó, không đụng chuột phím thật.
 Chạy: bash build_host.sh && python tests/pc_view_test.py [--shots thư_mục]
 """
-import asyncio, contextlib, ctypes, ctypes.wintypes as wt, functools, json, msvcrt, os, pathlib, shutil, struct, subprocess, sys, tempfile, time
+import asyncio, contextlib, ctypes, ctypes.wintypes as wt, functools, hashlib, io, json, msvcrt, os, pathlib, shutil, struct, subprocess, sys, tempfile, time
 
-import numpy as np
+import aiohttp, numpy as np
+from PIL import Image
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from web_client_test import COLORS, CORNERS, ROOT, FakePC, corner_xy, h264_frame
 
@@ -20,7 +21,8 @@ u.SendMessageW.restype, u.GetSubMenu.restype, u.CreateDesktopW.restype = ctypes.
 u.GetMenuItemCount.argtypes, u.GetSubMenu.argtypes, u.GetMenuState.argtypes = [wt.HMENU], [wt.HMENU, ctypes.c_int], [wt.HMENU, wt.UINT, wt.UINT]
 u.GetMenuStringW.argtypes = [wt.HMENU, wt.UINT, wt.LPWSTR, ctypes.c_int, wt.UINT]
 WM_COMMAND, WM_SETTEXT, WM_CLOSE, WM_KILLFOCUS = 0x111, 0x0C, 0x10, 0x08
-ID_SAVE, ID_PCADD, ID_VROT, ID_VFULL, ID_VGAME, ID_VQUAL, ID_VCLOSE, ID_VSOUND, ID_NAV, ID_PCGO = 104, 130, 131, 132, 133, 134, 135, 136, 300, 400
+ID_SAVE, ID_PCADD, ID_VROT, ID_VFULL, ID_VGAME, ID_VQUAL, ID_VCLOSE, ID_VSOUND, ID_SEG, ID_NAV, ID_PCGO = 104, 130, 131, 132, 133, 134, 135, 136, 200, 300, 400
+RES, FPS, RATE, HEVC, DISP, CLIP, ARROW = range(10, 17)  # nhóm phân đoạn trong bảng Chất lượng
 
 
 def windows(pid, cls, parent=None):
@@ -161,8 +163,11 @@ class UdpPC(asyncio.DatagramProtocol):
 class App:
     def __init__(self, data, port):
         self.data = data
-        # có sẵn tài khoản để app không mở hộp "Tạo tài khoản" lúc khởi động
+        # có sẵn tài khoản để app không mở hộp "Tạo tài khoản" lúc khởi động; một thiết bị đã đăng nhập; hình nền mẫu
         (data / "remote_account.txt").write_text("demo\n" + "0" * 32 + "\n600000\n" + "0" * 64 + "\n")
+        (data / "remote_devices.txt").write_text(hashlib.sha256(b"d" * 64).hexdigest() + "\n")
+        Image.new("RGB", (2560, 1440), (200, 90, 30)).save(data / "wall.jpg", quality=95)
+        self.port, self.asking = port, False  # asking: đang mở hộp hỏi của Windows (MessageBox), loại này luôn tự kích hoạt
         self.log = open(data / "log.txt", "wb")
         self.p = subprocess.Popen([ROOT / "remote_host.exe", "--test", "--data", str(data), "--port", str(port), "--theme", "light"], stdout=self.log)
 
@@ -193,26 +198,33 @@ class App:
         self.cmd(d, ID_SAVE)
         await until(lambda: self.dialog() != d, "hộp đăng nhập đóng")
 
-    def info(self):  # thông số và tình hình gửi file: trên thanh công cụ, cửa sổ hẹp thì ở tiêu đề
-        return " ".join(text(h) for h in [self.view(), *windows(self.p.pid, "Static", self.view())])
+    def panel(self):
+        return next(iter(windows(self.p.pid, "RemoteDeskPanel")), None)
 
-    async def menu(self, *path, seen=None):
-        """Mở menu Chất lượng, đi bằng phím mũi tên tới mục có tên trong path rồi Enter (không có path thì Esc). Trả về các mục."""
-        self.cmd(self.view(), ID_VQUAL)
-        pop = (await until(lambda: windows(self.p.pid, "#32768"), "menu Chất lượng"))[0]
-        items = level = menu_items(u.SendMessageW(pop, 0x1E1, 0, 0))  # MN_GETHMENU
-        if seen:
-            await asyncio.sleep(0.3)
-            seen(pop)
-        press = lambda vk: u.PostMessageW(self.view(), 0x100, vk, 1)
-        for i, name in enumerate(path):
-            at = [t for t, *_ in level if t].index(name)
-            for _ in range(at + (i == 0)):  # menu con mở ra là mục đầu đã được chọn sẵn
-                press(0x28)
-            press(0x27 if i + 1 < len(path) else 0x0D)
-            level = next(sub for t, _, sub in level if t == name)
-        if not path:
-            press(0x1B)
+    def info(self):  # thông số và tình hình gửi file: trên thanh công cụ, cửa sổ hẹp thì ở tiêu đề; đủ hơn trong bảng Chất lượng
+        tops = [h for h in (self.view(), self.panel()) if h]
+        return " ".join(text(h) for h in [*tops, *(s for t in tops for s in windows(self.p.pid, "Static", t))])
+
+    def chosen(self):
+        """Mức đang chọn của từng nhóm trong bảng Chất lượng; nhóm không có mức nào sáng (giá trị lẻ) thì không có mặt."""
+        out = {}
+        for h in windows(self.p.pid, "Button", self.panel()):
+            name, mark, _ = text(h).partition(", đang chọn")
+            if mark:
+                out[(u.GetDlgCtrlID(h) - ID_SEG) // 10] = name
+        return out
+
+    async def pick(self, grp, i, name):
+        self.cmd(self.panel(), ID_SEG + grp * 10 + i)
+        await until(lambda: self.chosen().get(grp) == name, f"mức {name} sáng lên")
+
+    async def context(self, h, take=None):
+        """Mở menu chuột phải của một máy trong lưới (như Shift+F10), chọn mục thứ take bằng phím mũi tên rồi Enter; None thì Esc."""
+        u.PostMessageW(self.main, 0x7B, h, -1)
+        pop = (await until(lambda: windows(self.p.pid, "#32768"), "menu của một máy"))[0]
+        items = [t for t, *_ in menu_items(u.SendMessageW(pop, 0x1E1, 0, 0))]  # MN_GETHMENU
+        for vk in [0x1B] if take is None else [0x28] * (take + 1) + [0x0D]:
+            u.PostMessageW(self.main, 0x100, vk, 1)
         await until(lambda: not windows(self.p.pid, "#32768"), "menu đóng")
         return items
 
@@ -236,7 +248,7 @@ async def running(port):
     async def guard():
         await app.start()
         tid, info = u.GetWindowThreadProcessId(app.main, None), (ctypes.c_uint64 * 9)(72)  # GUITHREADINFO: [1] cửa sổ kích hoạt, [2] có focus
-        while True:
+        while not app.asking:
             if u.GetGUIThreadInfo(tid, info) and (info[1] or info[2]):
                 stolen.append(text(info[1] or info[2]))
             await asyncio.sleep(0.01)
@@ -270,13 +282,21 @@ async def look(shots=None):
     """Đăng nhập, xoay, chuột phím, toàn màn hình, tiếng."""
     def save(name, h):
         if shots:
-            from PIL import Image
             Image.fromarray(shot(h, True).astype(np.uint8)).save(pathlib.Path(shots) / (name + ".png"))
 
     async with running(18461) as (tmp, pc, app):
         addr = f"127.0.0.1:{pc.port}"
-        app.cmd(app.main, ID_NAV + 1)
-        await asyncio.sleep(0.6)
+        # trang đầu: PC này là màn hình mang hình nền của nó. Thiết bị đã đăng nhập xin được hình đó, máy lạ thì không
+        near = lambda img, x, y, want: abs(img[y, x] - want).max() < 12
+        await until(lambda: near(shot(app.main), 250, 150, (200, 90, 30)), "hình nền của máy này")
+        async with aiohttp.ClientSession() as http:
+            url = f"https://127.0.0.1:{app.port}/art?id=wall"
+            async with http.get(url, ssl=False, headers={"X-Token": "d" * 64}) as r:
+                img = Image.open(io.BytesIO(await r.read())).convert("RGB")
+                assert r.status == 200 and img.size == (1280, 720) and near(np.array(img).astype(int), 640, 360, (200, 90, 30)), (r.status, img.size)
+            async with http.get(url, ssl=False) as r:
+                assert r.status == 401, r.status
+        print("hình nền: đúng, chỉ đưa cho thiết bị đã đăng nhập")
         save("pc_empty", app.main)
         # đăng nhập: địa chỉ sai, mật khẩu sai, rồi đúng
         app.cmd(app.main, ID_PCADD)
@@ -374,39 +394,66 @@ async def look(shots=None):
             assert any(text(b) == "Tiếng: " + want for b in windows(app.p.pid, "Button", app.view()))
         print(f"tiếng: đúng từng mẫu trong {len(raw) / 48000:.1f} giây, bật/tắt đúng")
 
-        # menu Chất lượng: mở ra thì thả phím đang giữ, đánh dấu đúng mức đang dùng, chọn mục nào thì PC kia nhận đúng mục đó
-        on = lambda items: [t for t, checked, _ in items if checked]
-        clip, arrow = "Chép dán chung giữa hai máy", "Hiện thêm con trỏ của máy này (mạng trễ dễ nhắm hơn)"
+        # bảng Chất lượng: mở ra thì thả phím đang giữ, sáng đúng mức đang dùng, chọn mức nào thì PC kia nhận đúng mức đó
         await drain(pc)
         app.key(0x57, True)
-        m = await app.menu(seen=lambda h: save("view_menu", h))
-        sub = {t: s for t, _, s in m if s}
-        assert [on(sub[t]) for t in ("Độ phân giải", "Khung hình", "Bitrate", "Màn hình")] == [[], ["60 khung/s"], ["20 Mbps"], ["Chính"]], m
-        assert on(m) == [clip] and [(k["keys"], k["d"]) for k in await drain(pc, 2)] == [("W", 1), ("W", 0)], m
-        for path, want in ((("Độ phân giải", "1440p"), {"w": 2560}), (("Độ phân giải", "Gốc"), {"w": 0}), (("Khung hình", "120 khung/s"), {"fps": 120}),
-                           (("Bitrate", "5 Mbps"), {"mbps": 5}), (("Màn hình", "Thứ 2"), {"disp": 1})):
-            await app.menu(*path)
-            assert (k := await drain(pc, 1)) == [{"t": "quality", **want}], (path, k)
+        app.cmd(app.view(), ID_VQUAL)
+        await until(app.panel, "bảng Chất lượng")
+        hevc = a["hevc"]  # máy này không giải mã được HEVC thì bảng không có hàng Mã hoá
+        want = {FPS: "60", RATE: "20", DISP: "Chính", CLIP: "Bật", ARROW: "Ẩn"} | ({HEVC: "HEVC"} if hevc else {})
+        await until(lambda: app.chosen() == want, "mức PC kia đang dùng")
+        assert "Độ phân giải: 1600 px" in app.info() and f"Đang nhận {640}×{360} HEVC" in app.info(), app.info()
+        assert [(k["keys"], k["d"]) for k in await drain(pc, 2)] == [("W", 1), ("W", 0)]
+        save("view_panel", app.panel())
+        for grp, i, name, want in ((RES, 2, "1440p", {"w": 2560}), (RES, 3, "Gốc", {"w": 0}), (FPS, 3, "120", {"fps": 120}), (RATE, 0, "5", {"mbps": 5}),
+                                   (DISP, 1, "Thứ 2", {"disp": 1}), *([(HEVC, 0, "H.264", {"hevc": 0})] if hevc else [])):
+            await app.pick(grp, i, name)
+            assert (k := await drain(pc, 1)) == [{"t": "quality", **want}], (name, k)
         hides = lambda: u.SendMessageW(video, 0x20, video, 0x2000001)  # WM_SETCURSOR trong hình: 1 = giấu con trỏ của máy này
-        await app.menu(clip)
-        await app.menu(arrow)
+        await app.pick(CLIP, 0, "Tắt")
+        await app.pick(ARROW, 1, "Hiện")
         assert (k := await drain(pc, 1)) == [{"t": "clip", "on": 0}] and not hides(), k
-        assert (k := on(await app.menu(clip))) == [arrow], k
-        assert (k := on(await app.menu(arrow))) == [clip, arrow], k
+        await app.pick(CLIP, 1, "Bật")
+        await app.pick(ARROW, 0, "Ẩn")
         assert (k := await drain(pc, 1)) == [{"t": "clip", "on": 1}] and hides(), k
-        assert (k := on(await app.menu())) == [clip], k
-        print("menu Chất lượng: đúng")
+        for close in (lambda: app.cmd(app.view(), ID_VQUAL), lambda: app.cmd(app.panel(), 2)):  # bấm lại nút, phím Esc
+            close()
+            await until(lambda: not app.panel(), "bảng đóng")
+            app.cmd(app.view(), ID_VQUAL)
+            await until(app.panel, "bảng mở lại")
+        app.cmd(app.view(), ID_VCLOSE)
+        await until(lambda: not app.view() and not app.panel(), "đóng cửa sổ thì bảng cũng đóng")
+        print("bảng Chất lượng: đúng")
+
+        # lưới máy khác: PC vừa vào mang hình nền của nó; bấm đúp chỉ vào một lần; menu của máy: quên thì phải hỏi lại
+        cell = await until(lambda: next((h for h in windows(app.p.pid, "Button", app.main) if text(h) == "PC-THU, Đang bật"), None), "PC-THU trong lưới")
+        await until(lambda: near(shot(cell), size(cell)[0] // 2, 50, (40, 160, 90)), "hình nền của PC-THU")
+        saved = list((tmp / "hinh_nen").iterdir())
+        assert len(saved) == 1 and saved[0].read_bytes() == pc.wall.getvalue(), saved
+        save("pc_grid", app.main)
+        n = len(pc.auth)
+        app.cmd(app.main, 5 << 16 | ID_PCGO)  # BN_DBLCLK
+        assert await app.context(cell) == ["Kết nối", "Quên máy này…"] and len(pc.auth) == n
+        await app.context(cell, 0)
+        await until(app.video, "vào lại từ menu")
+        app.cmd(app.view(), ID_VCLOSE)
+        await until(lambda: not app.view(), "đóng cửa sổ")
+        app.asking = True
+        await app.context(cell, 1)
+        ask = await until(lambda: next(iter(windows(app.p.pid, "#32770")), None), "hỏi trước khi quên")
+        assert text(ask) == "Quên PC-THU?" and saved[0].exists()
+        app.cmd(ask, 6)
+        await until(lambda: not u.IsWindowVisible(cell) and not saved[0].exists(), "đã quên cả hình nền")
+        print("lưới máy khác: đúng")
 
 
 async def link(shots=None):
     """Chép dán, file, tay cầm, đường UDP, rớt mạng rồi nối lại. Cửa sổ xoay 90 độ suốt."""
     def save(name, h):
         if shots:
-            from PIL import Image
             Image.fromarray(shot(h, True).astype(np.uint8)).save(pathlib.Path(shots) / (name + ".png"))
 
     async with running(18462) as (tmp, pc, app):
-        app.cmd(app.main, ID_NAV + 1)
         app.cmd(app.main, ID_PCADD)
         await app.login(f"127.0.0.1:{pc.port}", "demo", "matkhau12")
         video, a = await until(app.video, "hình của PC kia"), pc.auth[-1]
@@ -466,6 +513,7 @@ async def link(shots=None):
             x, y = corner_xy(w, h, 1, "R")
             return min(COLORS, key=lambda c: abs(img[int(y), int(x)] - COLORS[c]).max())
 
+        app.cmd(app.view(), ID_VQUAL)  # bảng Chất lượng ghi hình đang đi đường nào
         red, yellow = pc.frame, h264_frame("YBGR")
         await until(lambda: udp.peer, "cửa sổ trả đúng thử thách UDP")
         pc.frame = yellow
@@ -477,7 +525,7 @@ async def link(shots=None):
         assert corner() == "Y", "khung TCP tới trễ không được đè lên hình UDP"
         pc.hold, pc.frame = False, red + b"\0\0\0\1\x0c" + b"\xff" * 300000 + b"\x80"  # khung lớn 2 khối (đệm bằng NAL rỗng)
         await until(lambda: corner() == "R", "khung khoá lớn qua UDP")
-        await until(lambda: udp.stats[3] > 10 and "UDP" in app.info(), "báo cáo và nhãn UDP")
+        await until(lambda: udp.stats[3] > 10 and "qua UDP" in app.info(), "báo cáo và nhãn UDP")
         assert udp.stats[1] > 40 and udp.stats[2] == 0, f"mất gói trong mức dư thì không được mất khung: {udp.stats}"
         pc.take()
         udp.skip = 1
@@ -485,7 +533,7 @@ async def link(shots=None):
         await until(lambda: udp.stats[2] == 1, "báo mất đúng một khung")
         udp.on, pc.frame = False, yellow
         await until(lambda: corner() == "Y", "quay về TCP")
-        await until(lambda: "UDP" not in app.info(), "nhãn khi về TCP")
+        await until(lambda: "qua TCP" in app.info(), "nhãn khi về TCP")
         pc.frame, pc.udp = red, None
         await until(lambda: corner() == "R", "hình qua TCP")
         print(f"đường UDP: {udp.stats[0]} mảnh, dựng lại {udp.stats[1]} mảnh bị mất, về TCP đúng")

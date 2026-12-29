@@ -4,6 +4,7 @@ selfIdentity.plist
 remote_pin.txt
 remote_devices.txt
 remote_account.txt
+hinh_nen/
 # File nhị phân lớn hoặc đã ký bằng chứng chỉ riêng
 ios.exe
 go-ios/

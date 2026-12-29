@@ -111,6 +111,7 @@ Section "Uninstall"
     Delete "$INSTDIR\remote_settings.ini"
     Delete "$INSTDIR\remote_keymap.json"
     Delete "$INSTDIR\remote_pin.txt"
+    RMDir /r "$INSTDIR\hinh_nen"  ; hình nền của các PC đã điều khiển
   keep:
   RMDir "$INSTDIR"  ; chỉ xoá khi thư mục đã trống
 SectionEnd
