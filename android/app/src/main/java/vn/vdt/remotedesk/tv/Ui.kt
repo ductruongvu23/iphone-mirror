@@ -79,6 +79,10 @@ fun Context.tile(face: View, w: Int, h: Int, name: String, chosen: () -> Unit = 
     val ring = FrameLayout(context).apply {
         setPadding(dp(5), dp(5), dp(5), dp(5))
         addView(face, FrameLayout.LayoutParams(dp(w), dp(h)))
+        addOnLayoutChangeListener { v, l, t, r, b, _, _, _, _ ->  // không đặt lúc nhận con trỏ: ô đầu được chọn khi chưa có kích thước
+            v.pivotX = (r - l) / 2f
+            v.pivotY = (b - t).toFloat()  // lớn lên phía trên, không đè tên
+        }
     }
     val under = context.label(name, 15f, SLATE).apply {
         maxLines = 1
@@ -93,8 +97,6 @@ fun Context.tile(face: View, w: Int, h: Int, name: String, chosen: () -> Unit = 
     setOnClickListener { click() }
     setOnFocusChangeListener { _, f ->
         ring.foreground = if (f) context.box(0, 14, Color.WHITE) else null
-        ring.pivotX = ring.width / 2f
-        ring.pivotY = ring.height.toFloat()  // lớn lên phía trên, không đè tên
         val big = if (f) 1 + 16f / w else 1f  // rộng thêm 16 dp dù ô to hay nhỏ: không đè sang ô bên cạnh
         ring.animate().scaleX(big).scaleY(big).setDuration(120).start()
         under.setTextColor(if (f) INK else SLATE)

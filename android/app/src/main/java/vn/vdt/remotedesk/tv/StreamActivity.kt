@@ -381,7 +381,8 @@ class StreamActivity : Activity() {
 
     // ---- tay cầm ----
 
-    private fun isPad(d: InputDevice) = d.supportsSource(InputDevice.SOURCE_GAMEPAD) || d.supportsSource(InputDevice.SOURCE_JOYSTICK)
+    /** Có cần analog mới là tay cầm: thiết bị ảo của TV ("virtual-search", remote trên điện thoại) cũng tự nhận là GAMEPAD. */
+    private fun isPad(d: InputDevice) = d.supportsSource(InputDevice.SOURCE_JOYSTICK)
 
     private fun sendPad() {
         val m = JSONObject().put("t", "pad").put("b", padKeys or padHat)
