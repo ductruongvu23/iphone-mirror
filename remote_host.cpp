@@ -1118,28 +1118,48 @@ static int adapt_bitrate(int cur, int max_mbps, double busy, int& calm) {
     return std::min(max_mbps, cur + std::max(1, cur / 5));
 }
 
-static bool cert_ok(PCCERT_CONTEXT c, const std::vector<string>& ips) {
-    FILETIME now;
-    GetSystemTimeAsFileTime(&now);
-    if (CompareFileTime(&c->pCertInfo->NotAfter, &now) <= 0) return false;
+static std::vector<in_addr> cert_ips(PCCERT_CONTEXT c) {  // các địa chỉ ghi trong chứng chỉ
+    std::vector<in_addr> v;
     PCERT_EXTENSION e = CertFindExtension(szOID_SUBJECT_ALT_NAME2, c->pCertInfo->cExtension, c->pCertInfo->rgExtension);
     CERT_ALT_NAME_INFO* info;
     DWORD n;
     if (!e || !CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ALTERNATE_NAME, e->Value.pbData, e->Value.cbData,
                                    CRYPT_DECODE_ALLOC_FLAG, nullptr, &info, &n))
-        return false;
-    bool all = true;
+        return v;
+    for (DWORD i = 0; i < info->cAltEntry; i++)
+        if (auto& a = info->rgAltEntry[i]; a.dwAltNameChoice == CERT_ALT_NAME_IP_ADDRESS && a.IPAddress.cbData == 4)
+            memcpy(&v.emplace_back(), a.IPAddress.pbData, 4);
+    LocalFree(info);
+    return v;
+}
+static void add_ip(std::vector<in_addr>& v, in_addr a) {
+    if (std::none_of(v.begin(), v.end(), [&](auto& x) { return x.s_addr == a.s_addr; })) v.push_back(a);
+}
+static bool cert_ok(PCCERT_CONTEXT c, const std::vector<string>& ips) {
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    if (CompareFileTime(&c->pCertInfo->NotAfter, &now) <= 0) return false;
+    auto has = cert_ips(c);
+    return std::all_of(ips.begin(), ips.end(), [&](auto& ip) {
+        in_addr a;
+        inet_pton(AF_INET, ip.c_str(), &a);
+        return std::any_of(has.begin(), has.end(), [&](auto& x) { return x.s_addr == a.s_addr; });
+    });
+}
+// Thiết bị ghim SHA-256 của chứng chỉ, nên mỗi lần làm chứng chỉ mới là iPhone, TV, PC khác đều hỏi tin lại. Để hiếm khi phải làm:
+// ghi sẵn cả dải /24 của mạng nhà (router cấp IP khác vẫn đúng), và giữ địa chỉ của các mạng từng dùng (máy xách tay).
+static std::vector<in_addr> cert_cover(const std::vector<string>& ips, const std::vector<in_addr>& old) {
+    std::vector<in_addr> v;
     for (auto& ip : ips) {
         in_addr a;
         inet_pton(AF_INET, ip.c_str(), &a);
-        bool f = false;
-        for (DWORD i = 0; i < info->cAltEntry; i++)
-            f |= info->rgAltEntry[i].dwAltNameChoice == CERT_ALT_NAME_IP_ADDRESS && info->rgAltEntry[i].IPAddress.cbData == 4 &&
-                 !memcmp(info->rgAltEntry[i].IPAddress.pbData, &a, 4);
-        all &= f;
+        add_ip(v, a);
+        BYTE b1 = a.S_un.S_un_b.s_b1, b2 = a.S_un.S_un_b.s_b2;
+        if (b1 == 10 || (b1 == 192 && b2 == 168) || (b1 == 172 && b2 >= 16 && b2 < 32))
+            for (int i = 1; i < 255; i++) a.S_un.S_un_b.s_b4 = (BYTE)i, add_ip(v, a);
     }
-    LocalFree(info);
-    return all;
+    for (auto& a : old) if (v.size() < 1100) add_ip(v, a);  // khoảng 4 mạng, 6 byte một địa chỉ
+    return v;
 }
 static PCCERT_CONTEXT ensure_cert(const std::wstring& cn, const std::vector<string>& ips, bool& created) {
     created = false;
@@ -1149,7 +1169,11 @@ static PCCERT_CONTEXT ensure_cert(const std::wstring& cn, const std::vector<stri
     std::vector<PCCERT_CONTEXT> stale;
     while ((c = CertFindCertificateInStore(st, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_W, cn.c_str(), c)))
         (!good && cert_ok(c, ips) ? good : stale.emplace_back()) = CertDuplicateCertificateContext(c);
-    for (auto s : stale) CertDeleteCertificateFromStore(s);
+    std::vector<in_addr> addrs;
+    for (auto s : stale) {
+        for (auto& a : cert_ips(s)) add_ip(addrs, a);
+        CertDeleteCertificateFromStore(s);
+    }
     if (good) return CertCloseStore(st, 0), good;
 
     std::wstring keyname = L"RemoteDesk-" + cn;
@@ -1168,13 +1192,11 @@ static PCCERT_CONTEXT ensure_cert(const std::wstring& cn, const std::vector<stri
     CertStrToNameW(X509_ASN_ENCODING, dn.c_str(), CERT_X500_NAME_STR, nullptr, nb.data(), &nlen, nullptr);
     CERT_NAME_BLOB name{nlen, nb.data()};
 
-    std::vector<in_addr> addrs(ips.size());
-    std::vector<CERT_ALT_NAME_ENTRY> alt(1 + ips.size());
+    addrs = cert_cover(ips, addrs);
+    std::vector<CERT_ALT_NAME_ENTRY> alt(1 + addrs.size());
     alt[0].dwAltNameChoice = CERT_ALT_NAME_DNS_NAME, alt[0].pwszDNSName = (LPWSTR)L"localhost";
-    for (size_t i = 0; i < ips.size(); i++) {
-        inet_pton(AF_INET, ips[i].c_str(), &addrs[i]);
+    for (size_t i = 0; i < addrs.size(); i++)
         alt[i + 1].dwAltNameChoice = CERT_ALT_NAME_IP_ADDRESS, alt[i + 1].IPAddress = {4, (BYTE*)&addrs[i]};
-    }
     CERT_ALT_NAME_INFO san{(DWORD)alt.size(), alt.data()};
     LPSTR eku_oid = (LPSTR)szOID_PKIX_KP_SERVER_AUTH;
     CERT_ENHKEY_USAGE eku{1, &eku_oid};
@@ -3572,7 +3594,12 @@ static bool tls_cred(CredHandle& h, PCCERT_CONTEXT cert) {
     return AcquireCredentialsHandleW(nullptr, (LPWSTR)UNISP_NAME_W, use, nullptr, &old, nullptr, nullptr, &h, nullptr) == SEC_E_OK;
 }
 static bool setup_tls(const std::wstring& cn, bool& created) {
-    g_cert = ensure_cert(cn, local_ips(), created);
+    std::vector<string> ips;  // chạy thử: để trống, không bao giờ làm lại chứng chỉ thật
+    if (!g_test) {  // không tính card ảo (WSL, Hyper-V) và địa chỉ tự đặt 169.254: mỗi lần khởi động một khác
+        ips = {"127.0.0.1"};
+        for (auto& ip : reachable_ips()) if (!ip.starts_with("169.254.")) ips.push_back(ip);
+    }
+    g_cert = ensure_cert(cn, ips, created);
     return g_cert && tls_cred(g_cred, g_cert) && tls_cred(g_ccred, nullptr);
 }
 
@@ -7190,10 +7217,16 @@ static int self_test() {
     CoUninitialize();
     // Chứng chỉ: tạo, dùng lại, xoá (tên riêng cho test, không đụng chứng chỉ thật)
     bool created;
+    delete_cert(ensure_cert(L"RemoteDesk Selftest", {}, created), L"RemoteDesk Selftest");  // lần trước hỏng giữa chừng thì còn sót
     PCCERT_CONTEXT c = ensure_cert(L"RemoteDesk Selftest", {"127.0.0.1", "10.1.2.3"}, created);
     CHECK(c && created && cert_ok(c, {"10.1.2.3"}) && !cert_ok(c, {"10.9.9.9"}));
-    PCCERT_CONTEXT c2 = ensure_cert(L"RemoteDesk Selftest", {"127.0.0.1"}, created);
+    PCCERT_CONTEXT c2 = ensure_cert(L"RemoteDesk Selftest", {"127.0.0.1", "10.1.2.200"}, created);  // router cấp IP khác: vẫn chứng chỉ cũ
     CHECK(c2 && !created);
+    c = ensure_cert(L"RemoteDesk Selftest", {"127.0.0.1", "192.168.7.9", "100.64.1.2"}, created);  // sang mạng khác: làm mới, nhớ mạng cũ
+    CHECK(c && created && cert_ok(c, {"192.168.7.254", "10.1.2.3", "100.64.1.2"}) && !cert_ok(c, {"100.64.1.3"}));
+    std::vector<in_addr> known;
+    for (int i = 0; i < 9; i++) known = cert_cover({"10.0." + std::to_string(i) + ".5"}, known);
+    CHECK(known.size() == 1100 && known[0].s_addr == inet_addr("10.0.8.5"));  // đi nhiều mạng thì bỏ bớt mạng cũ nhất
     {  // nối TLS + WebSocket hai đầu trong cùng tiến trình: ghim đúng chứng chỉ, tin hai chiều, khung hình lớn, mã đóng
         CHECK(tls_cred(g_cred, c) && tls_cred(g_ccred, nullptr));
         SOCKET l = listen_on(0, true);
@@ -7255,8 +7288,8 @@ static int self_test() {
         CHECK(end == VE_CERT && got.empty());
         FreeCredentialsHandle(&g_cred), FreeCredentialsHandle(&g_ccred);
     }
-    delete_cert(c2, L"RemoteDesk Selftest");
-    CertFreeCertificateContext(c);
+    delete_cert(c, L"RemoteDesk Selftest");
+    CertFreeCertificateContext(c2);
     CHECK(quality_ok(0, 0) && quality_ok(0, 1600) && !quality_ok(0, 100) && !quality_ok(0, 5000));  // chất lượng chỉnh từ iPhone
     CHECK(quality_ok(1, 75) && !quality_ok(1, 0) && !quality_ok(1, 500) && quality_ok(2, 35) && !quality_ok(2, 0) && !quality_ok(2, 1000));
     CHECK(pick(RATE_V, 5, 35, -1) == -1 && pick(RATE_V, 5, 20, -1) == 2);
