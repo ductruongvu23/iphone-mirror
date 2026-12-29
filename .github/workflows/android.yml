@@ -56,13 +56,14 @@ jobs:
           yes | sdkmanager --install emulator platform-tools "$IMG" > sdk.log || { tail -20 sdk.log; sdkmanager --list | grep android-tv; exit 1; }
           echo no | avdmanager create avd -n tv -k "$IMG" -d tv_1080p
           echo 'hw.keyboard=yes' >> "$ANDROID_AVD_HOME/tv.avd/config.ini"
+          adb start-server  # tạo khoá adb trước khi máy ảo bật, kẻo máy ảo không nhận adb này ("device unauthorized")
           nohup emulator -avd tv -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
           timeout 300 adb wait-for-device shell 'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 1; done' || { tail -30 emulator.log; exit 1; }
           wait $PIP
       - name: Thử app
         run: python tests/tv_test.py app-debug.apk shots
       - if: failure()
-        run: adb logcat -d -v time > shots/logcat.txt; tail -20 emulator.log
+        run: timeout 30 adb logcat -d -v time > shots/logcat.txt; tail -20 emulator.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
