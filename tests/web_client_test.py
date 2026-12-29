@@ -36,7 +36,8 @@ def h264_frame(order="RGBY"):
 
 
 class FakePC:
-    def __init__(self):
+    def __init__(self, name="PC-THU"):
+        self.name = name
         self.msgs, self.auth, self.disps, self.socks, self.uploads = [], [], [0, 2], [], {}
         self.wall, self.asked = io.BytesIO(), 0  # hình nền một màu; số lần được hỏi
         Image.new("RGB", (1280, 720), (40, 160, 90)).save(self.wall, "JPEG", quality=95)
@@ -91,7 +92,7 @@ class FakePC:
             await s.send_str('{"t":"badlogin"}')
             await s.close()
             return s
-        hello = {"t": "hello", "name": "PC-THU", "addrs": ["10.9.9.9:8443"], "token": "t" * 64, "keymap": None}
+        hello = {"t": "hello", "name": self.name, "addrs": ["10.9.9.9:8443"], "token": "t" * 64, "keymap": None}
         if a.get("udp") and self.udp:
             hello["udp"] = {"key": base64.b64encode(self.udp.key).decode(), "sid": self.udp.sid}
         await s.send_str(json.dumps(hello))
