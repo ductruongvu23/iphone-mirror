@@ -50,10 +50,12 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           echo "$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin" | tr : '\n' >> "$GITHUB_PATH"
           export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"  # máy GitHub đặt XDG_CONFIG_HOME nên avdmanager để chỗ khác
+          mkdir -p "$ANDROID_AVD_HOME" shots
           pip install -q aiohttp cryptography av numpy pillow & PIP=$!
           yes | sdkmanager --install emulator platform-tools "$IMG" > sdk.log || { tail -20 sdk.log; sdkmanager --list | grep android-tv; exit 1; }
           echo no | avdmanager create avd -n tv -k "$IMG" -d tv_1080p
-          echo 'hw.keyboard=yes' >> ~/.android/avd/tv.avd/config.ini
+          echo 'hw.keyboard=yes' >> "$ANDROID_AVD_HOME/tv.avd/config.ini"
           nohup emulator -avd tv -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
           timeout 300 adb wait-for-device shell 'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 1; done' || { tail -30 emulator.log; exit 1; }
           wait $PIP
