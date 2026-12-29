@@ -159,7 +159,9 @@ class Page:
         await self.cmd("Input.dispatchTouchEvent", type="touchEnd", touchPoints=[])
 
     async def click(self, sel):
-        x, y = await self.js(f"(()=>{{const r=document.querySelector('{sel}').getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]}})()")
+        await self.press(*await self.js(f"(()=>{{const r=document.querySelector('{sel}').getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]}})()"))
+
+    async def press(self, x, y):
         for t in ("mousePressed", "mouseReleased"):
             await self.cmd("Input.dispatchMouseEvent", type=t, x=x, y=y, button="left", clickCount=1)
 
@@ -248,13 +250,23 @@ async def main():
             # chất lượng: hiện đúng giá trị lẻ PC đang dùng, đổi là gửi ngay
             pc.take()
             await p.click("#bSet")
-            sel = await p.js("[...document.querySelectorAll('#help select')].map(s=>[s.value,s.options.length])")
-            assert sel[0] == ["1600", 5] and sel[1] == ["60", 4] and sel[-1] == ["0", 2], sel
-            await p.js("(()=>{const s=document.querySelectorAll('#help select');s[3].value='0';s[3].onchange();s[1].value='120';s[1].onchange();s[s.length-1].value='1';s[s.length-1].onchange()})()")
+            rows = "Object.fromEntries([...document.querySelectorAll('#panel fieldset')].map(f=>[f.firstChild.textContent,f.querySelector(':checked')?.value??null]))"
+            got = await p.js(rows)
+            hevc = {"Mã hoá": "1"} if await p.js("hevcOK") else {}
+            assert got == {"Độ phân giải: 1600 px": None, "Khung hình mỗi giây": "60", "Bitrate, Mbps": "20", **hevc, "Màn hình": "0", "Tiếng của PC": "1"}, got
+            for name, value in (("w", 1920), ("fps", 120), ("disp", 1), ("sound", 0)):
+                await p.click(f'#panel [name={name}][value="{value}"]')
             await asyncio.sleep(0.2)
-            assert pc.take() == [{"t": "audio", "on": 0}, {"t": "quality", "fps": 120}, {"t": "quality", "disp": 1}]
-            assert await p.js("!sound && store.get('sound')==='0'")
-            await p.js("help('')")
+            assert (got := pc.take()) == [{"t": "quality", "w": 1920}, {"t": "quality", "fps": 120}, {"t": "quality", "disp": 1}, {"t": "audio", "on": 0}], got
+            assert "Độ phân giải" in (got := await p.js(rows)) and got["Tiếng của PC"] == "0" and await p.js("!sound && store.get('sound')==='0'"), got
+            for how, shut in {"bấm lại nút": lambda: p.click("#bSet"), "bấm ra ngoài": lambda: p.press(60, 600),
+                              "phím Esc": lambda: p.cmd("Input.dispatchKeyEvent", type="rawKeyDown", code="Escape", key="Escape")}.items():
+                assert await p.js("!$('#sheet').hidden")
+                await shut()
+                assert await p.js("$('#sheet').hidden && $('#bSet').ariaExpanded==='false'"), f"bảng Chất lượng không đóng: {how}"
+                await p.click("#bSet")
+            await p.press(60, 600)
+            assert pc.take() == [] and await p.js("!document.pointerLockElement"), "cú bấm đóng bảng không được lọt sang PC kia"
             print("máy tính: đổi chất lượng và màn hình đúng")
 
             # khoá chuột: di chuyển theo hướng nhìn thấy, phím tắt xoay không lọt sang PC kia, nhả chuột thì nhả phím
@@ -315,6 +327,11 @@ async def main():
             await p.until(f"cv.width==={W} && frames>0", "hình trên điện thoại")
             bar = await p.js("(()=>{const r=$('#bar').getBoundingClientRect();return [r.left,r.right]})()")
             assert bar[0] >= 0 and bar[1] <= vw, f"thanh công cụ tràn màn điện thoại: {bar}"
+            await p.until("keysEl.children.length>10", "nút keymap")
+            keys = await p.js("[...keysEl.children].map(k=>{const r=k.getBoundingClientRect();return [k.textContent,r.left,r.top,r.right,r.bottom]})")
+            assert all(k[1] >= 0 and k[3] <= vw for k in keys), f"nút keymap lòi khỏi màn điện thoại: {keys}"
+            hit = [(a[0], b[0]) for i, a in enumerate(keys) for b in keys[:i] if a[1] < b[3] and b[1] < a[3] and a[2] < b[4] and b[2] < a[4]]
+            assert not hit, f"nút keymap đè nhau: {hit}"
             await p.js("keysEl.hidden=true; setRot(0); setMode('direct')")
             await check_rotation(p, vw, vh, lambda: p.js("$('#bRot').click()"), "điện thoại")
             for rot in range(4):
