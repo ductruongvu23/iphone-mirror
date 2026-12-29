@@ -47,7 +47,7 @@ struct ContentView: View {
                     }
                     ToolbarItem(placement: .primaryAction) {
                         Menu {
-                            Button { scanning = true } label: { Label("Quét mã QR trên PC", systemImage: "qrcode.viewfinder") }
+                            Button { scanning = true } label: { Label("Quét mã QR", systemImage: "qrcode.viewfinder") }
                             Button { form = .add } label: { Label("Thêm PC bằng địa chỉ", systemImage: "network") }
                             Button { addingVNC = true } label: { Label("Thêm iPhone (TrollVNC)", systemImage: "iphone") }
                         } label: {
@@ -102,7 +102,7 @@ struct ContentView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
                 if let newVersion {
-                    UpdateRow(version: newVersion).padding(16)
+                    UpdateRow(version: newVersion).padding(16).frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 if pcs.isEmpty { FirstPC(scan: { scanning = true }, add: { form = .add }) }
@@ -132,7 +132,7 @@ struct ContentView: View {
                 }
                 if !store.hosts.isEmpty { Text("Giữ lâu một máy để quên nó.").font(.footnote).foregroundStyle(Theme.slate) }
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 16)  // thẳng hàng với tiêu đề
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
         }

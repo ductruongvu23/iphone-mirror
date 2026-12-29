@@ -78,7 +78,11 @@ final class StreamUIView: UIView, UIKeyInput {
         didSet { if inset != oldValue && stickOrigin.isEmpty { for i in caps.indices { caps[i].center = home(i) } } }
     }
     private var keyWidth: CGFloat { max(1, bounds.width - 2 * inset) }
-    private func home(_ i: Int) -> CGPoint { CGPoint(x: inset + CGFloat(keys[i].x) * keyWidth, y: CGFloat(keys[i].y) * bounds.height) }
+    /// Chỗ của nút; màn hẹp (cầm dọc) thì lùi vào cho khỏi cụt ở mép.
+    private func home(_ i: Int) -> CGPoint {
+        let half = min(caps[i].bounds.width + 8, keyWidth) / 2
+        return CGPoint(x: inset + min(max(CGFloat(keys[i].x) * keyWidth, half), keyWidth - half), y: CGFloat(keys[i].y) * bounds.height)
+    }
 
     /// Nút thường xét trước (kể cả nằm trong vùng cần), rồi tới vùng cần. Cần nổi nhận ngón trong bán kính gấp 2,2 lần đế.
     private func control(at p: CGPoint) -> Int? {
@@ -685,13 +689,15 @@ struct TransferBadge: View {
 struct LinkBadge: View {
     let link: LinkStats
     var compact = false
+    @Environment(\.horizontalSizeClass) private var wide
+    @Environment(\.verticalSizeClass) private var tall
 
     var body: some View {
         HStack(spacing: 10) {
             Circle().fill([Color.green, .yellow, .red][link.quality]).frame(width: 8, height: 8)
             Text("\(link.fps) khung/s")
             Text("ping \(link.ping) ms")
-            if !compact {
+            if !compact && !(wide == .compact && tall == .regular) {  // cầm dọc không đủ chỗ cho cả dải
                 Text(String(format: "%.1f Mbps", link.mbps))
                 if !link.size.isEmpty { Text(link.size) }
                 Text(link.network)
@@ -749,7 +755,7 @@ struct ControlPanel: View {
                 Text(session.host.name).font(.display(17)).foregroundStyle(Theme.ink).lineLimit(1)
                 HStack(spacing: 6) {
                     Circle().fill([Color.green, .yellow, .red][session.link.quality]).frame(width: 7, height: 7)
-                    Text("\(session.link.fps) khung/s · \(session.link.ping) ms · \(session.link.network)").lineLimit(1)
+                    Text("\(session.link.fps) khung/s, \(session.link.ping) ms, \(session.link.network)").lineLimit(1)
                 }
                 .font(.text(11).monospacedDigit()).foregroundStyle(Theme.slate)
             }
@@ -906,7 +912,7 @@ struct ControlPanel: View {
         PanelSection("Kết nối") {
             Group {
                 LabeledRow("PC", value: session.current)
-                LabeledRow("Hình", value: "\(session.link.size) · \(session.link.enc)")
+                LabeledRow("Hình", value: "\(session.link.size), \(session.link.enc)")
                 LabeledRow("Băng thông", value: String(format: "%.1f Mbps", session.link.mbps))
                 LabeledRow("Phiên bản app", value: AppUpdate.current)
             }

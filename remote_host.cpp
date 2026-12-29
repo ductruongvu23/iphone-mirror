@@ -124,6 +124,7 @@ static string utf8(const std::wstring& w) {
 }
 
 static string pc_name() {
+    if (g_test) return "MAY-CHINH";  // chạy thử: tên và địa chỉ mẫu, ảnh chụp không lộ máy và mạng thật
     wchar_t c[MAX_COMPUTERNAME_LENGTH + 1];
     DWORD n = ARRAYSIZE(c);
     return GetComputerNameW(c, &n) ? utf8(c) : "PC";
@@ -1085,6 +1086,7 @@ static bool virtual_ip(const string& ip) {
     return false;
 }
 static std::vector<string> reachable_ips() {
+    if (g_test) return {"192.168.1.5"};
     std::vector<string> v;
     for (auto& ip : local_ips()) if (ip != "127.0.0.1" && (is_tailscale(ip) || !virtual_ip(ip))) v.push_back(ip);
     std::stable_partition(v.begin(), v.end(), [](const string& ip) { return !is_tailscale(ip); });
@@ -5492,7 +5494,11 @@ static int view_session(View& v, std::wstring& why, bool was_live) {
         if (code == 4000) end = VE_FAIL, why = L"Một thiết bị khác vừa kết nối tới PC kia.";
         if (code == 4001) end = VE_FAIL, why = L"PC kia đã ngắt kết nối.";
     }
-    v.live = false, v.udp = false, done = true;
+    v.live = false, v.udp = false;
+    {
+        std::lock_guard g(v.qm);  // đổi done ngoài khoá thì tx có thể lỡ lời gọi dậy và ngủ mãi: cửa sổ đứng ở "Đang kết nối…"
+        done = true;
+    }
     v.qc.notify_all();
     shutdown(s, SD_BOTH);
     tx.join(), pads.join();
@@ -6293,7 +6299,7 @@ static void pair_dialog() {
     g_qr = qr_make(pair_url(pair_start()));
     open_dialog(L"RemoteDeskPair", qr_proc, L"Ghép iPhone", DLG_W, PAIR_H);
     label(L"Ghép iPhone", 28, 22, 304, 44, F_HEAD, R_INK, R_CANVAS, SS_LEFT, g_dlg);
-    label(L"Trên iPhone, mở Remote Desk và bấm \"Quét mã QR trên PC\", hoặc quét bằng app Camera. Không cần nhập IP hay mật khẩu.",
+    label(L"Trên iPhone, mở Remote Desk và bấm \"Quét mã QR\", hoặc quét bằng app Camera. Không cần nhập IP hay mật khẩu.",
           28, 70, 304, 54, F_SMALL, R_SLATE, R_CANVAS, SS_LEFT, g_dlg);
     bool pub = false;
     std::wstring ips;

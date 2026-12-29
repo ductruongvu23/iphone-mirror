@@ -87,7 +87,7 @@ fun Context.tile(face: View, w: Int, h: Int, name: String, chosen: () -> Unit = 
     }
     orientation = LinearLayout.VERTICAL
     clipChildren = false
-    addView(ring)
+    addView(ring, lp(-2, -2))
     addView(under, lp(dp(w + 5), -2) { topMargin = dp(6) })
     isFocusable = true
     setOnClickListener { click() }
@@ -95,7 +95,8 @@ fun Context.tile(face: View, w: Int, h: Int, name: String, chosen: () -> Unit = 
         ring.foreground = if (f) context.box(0, 14, Color.WHITE) else null
         ring.pivotX = ring.width / 2f
         ring.pivotY = ring.height.toFloat()  // lớn lên phía trên, không đè tên
-        ring.animate().scaleX(if (f) 1.13f else 1f).scaleY(if (f) 1.13f else 1f).setDuration(120).start()
+        val big = if (f) 1 + 16f / w else 1f  // rộng thêm 16 dp dù ô to hay nhỏ: không đè sang ô bên cạnh
+        ring.animate().scaleX(big).scaleY(big).setDuration(120).start()
         under.setTextColor(if (f) INK else SLATE)
         if (f) chosen()
     }

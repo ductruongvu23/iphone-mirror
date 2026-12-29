@@ -38,7 +38,7 @@ def h264_frame(order="RGBY"):
 
 class FakePC:
     def __init__(self, name="PC-THU"):
-        self.name = name
+        self.name, self.gap = name, 0.05  # gap: giây giữa hai khung hình
         self.msgs, self.auth, self.disps, self.socks, self.uploads = [], [], [0, 2], [], {}
         self.wall, self.asked = io.BytesIO(), 0  # hình nền một màu; số lần được hỏi
         Image.new("RGB", (1280, 720), (40, 160, 90)).save(self.wall, "JPEG", quality=95)
@@ -106,7 +106,7 @@ class FakePC:
                 for _ in range(5 if a.get("audio") else 0):  # 50 ms hình đi kèm 50 ms tiếng
                     await s.send_bytes(tone(k))
                     k += 1
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(self.gap)
 
         self.socks.append(s)  # cho bộ thử tự ngắt từ phía PC
         task = asyncio.create_task(video())

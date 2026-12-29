@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.hardware.input.InputManager
 import android.net.Uri
@@ -187,7 +188,7 @@ class MainActivity : Activity() {
         if (row.childCount == 0) describe = show
         val t = tile(face, w, Screen.tall(WIDE), name, { chosen = key; describe = show; show() }, click)
         t.tag = key
-        row.addView(t, lp(-2, -2) { rightMargin = dp(8) })
+        row.addView(t, lp(-2, -2) { rightMargin = dp(14) })
         return t
     }
 
@@ -303,8 +304,9 @@ class MainActivity : Activity() {
     /** Tấm bên phải (đăng nhập, cài đặt): là một Dialog nên con trỏ ở trong tấm, nút Quay lại thì đóng. */
     private fun sheet(title: String, note: String, fill: LinearLayout.(Dialog) -> Unit) = Dialog(this).apply {
         val d = this
+        val scroll = ScrollView(context)
         requestWindowFeature(Window.FEATURE_NO_TITLE)
-        setContentView(ScrollView(context).apply {
+        setContentView(scroll.apply {
             isFillViewport = true
             addView(LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
@@ -319,10 +321,12 @@ class MainActivity : Activity() {
             setGravity(Gravity.END)
             setDimAmount(.5f)
             @Suppress("DEPRECATION")
-            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)  // bàn phím của TV che nửa dưới: ô đang gõ vẫn thấy
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or  // bàn phím của TV che nửa dưới: ô đang gõ vẫn thấy
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN)  // bấm OK ở ô nào mới mở bàn phím
         }
         show()
         window!!.setLayout(dp(420), ViewGroup.LayoutParams.MATCH_PARENT)
+        scroll.post { scroll.getFocusables(View.FOCUS_DOWN).find { it !== scroll }?.requestFocus() }  // không thì con trỏ nằm ở khung cuộn, không thấy đâu
     }
 
     // ---- cài đặt ----
@@ -448,6 +452,7 @@ class MainActivity : Activity() {
         textSize = 17f
         setSingleLine()
         inputType = InputType.TYPE_CLASS_TEXT or variation
+        typeface = Typeface.DEFAULT  // ô mật khẩu tự đổi sang chữ máy đánh chữ
         setTextColor(INK)
         setHintTextColor(LED_OFF)
         background = focusBox(BTN)

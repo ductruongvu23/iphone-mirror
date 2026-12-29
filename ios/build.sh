@@ -24,8 +24,9 @@ xcb() {
 }
 
 if [ "${1:-}" = "--test" ]; then
+  # ký tạm (ad hoc): app không ký thì Keychain của Simulator từ chối, khoá thiết bị không lưu được
   xcb -quiet -project RemoteDesk.xcodeproj -target RemoteDesk -configuration Debug -sdk iphonesimulator \
-    SYMROOT="$PWD/build" CODE_SIGNING_ALLOWED=NO build
+    SYMROOT="$PWD/build" CODE_SIGN_IDENTITY=- AD_HOC_CODE_SIGNING_ALLOWED=YES build
   UDID=$(xcrun simctl list devices available -j | python3 -c 'import json, sys
 d = json.load(sys.stdin)["devices"]
 print(next(x["udid"] for r in d if "iOS" in r for x in d[r] if "iPhone" in x["name"]))')
