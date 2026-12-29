@@ -5575,7 +5575,7 @@ static void view_thread(std::shared_ptr<View> v) {
 
 static void view_clip(View& v) {  // chuột game: nhốt con trỏ trong hình để không bấm nhầm ra ngoài
     RECT r{};
-    if (v.game && v.live && GetFocus() == v.video) {
+    if (v.game && v.live && GetFocus() == v.video && IsWindowVisible(v.video)) {
         GetClientRect(v.video, &r);
         MapWindowPoints(v.video, nullptr, (POINT*)&r, 2);
         ClipCursor(&r);
@@ -6013,6 +6013,7 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == VM_DARK) {  // PC kia không cho chụp màn hình: cất hình cuối, hiện lý do; có lại thì hiện hình
             ShowWindow(v->video, lp || !v->seen ? SW_HIDE : SW_SHOWNA);
             if (!lp && GetForegroundWindow() == h) SetFocus(v->video);
+            view_clip(*v);  // đang chơi bằng chuột game: chưa có hình thì thả chuột ra để bấm được thanh công cụ
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
