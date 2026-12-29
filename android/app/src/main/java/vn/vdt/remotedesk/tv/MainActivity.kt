@@ -109,6 +109,7 @@ class MainActivity : Activity() {
         visible = true
         input.registerInputDeviceListener(padListener, null)
         lan.clear()
+        hosts().firstOrNull()?.let { if (it != pcs.firstOrNull()?.addr) chosen = it }  // vừa vào một PC khác rồi quay về: chọn PC đó
         fillRow()
         showPad()
         settings?.let(::fillSettings)  // quay lại từ màn cấp quyền

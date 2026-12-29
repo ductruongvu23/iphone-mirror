@@ -76,6 +76,13 @@ async def main(out):
         await until("app dựng lại mảnh bị mất", lambda: udp.stats[1] > 20)
         assert udp.stats[2] == 0, f"mảnh nhận, dựng lại, khung mất: {udp.stats}"
 
+        # PC khoá màn hình: nói lý do thay cho hình đứng im; mở khoá thì hình hiện lại
+        pc.hold, pc.dark = True, "PC đang khoá hoặc Windows đang hỏi quyền quản trị. Mở khoá hay trả lời ngay trên PC, hình sẽ tự hiện lại."
+        await asyncio.sleep(3)
+        await shot(out, "pc_khoa")
+        pc.hold, pc.dark = False, None
+        await see(out, "mo_khoa", "BRYG")
+
         # chữ vừa chép và file PC gửi
         s = pc.socks[-1]
         await s.send_str(json.dumps({"t": "clip", "s": "chép từ PC"}))

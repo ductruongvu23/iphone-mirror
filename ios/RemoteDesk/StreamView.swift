@@ -624,7 +624,7 @@ struct StreamView: View {
 
     /// Lúc chưa có hình: hình nền của PC phủ kín màn, tên và trạng thái đè lên, như màn đầu của app TV.
     @ViewBuilder private var stage: some View {
-        if session.state != .streaming {
+        if session.state != .streaming || session.dark != nil {
             ZStack(alignment: .leading) {
                 Wallpaper(pic: pic, name: session.host.name).ignoresSafeArea()
                 LinearGradient(colors: [.black.opacity(0.8), .black.opacity(0.35)], startPoint: .leading, endPoint: .trailing).ignoresSafeArea()
@@ -644,6 +644,9 @@ struct StreamView: View {
                             Text("Đang kết nối…")
                         }
                         Button("Huỷ", action: close).secondaryStyle().padding(.top, 8)
+                    case .streaming:  // đã vào máy, PC chưa cho chụp màn hình
+                        Text(session.dark ?? "").fixedSize(horizontal: false, vertical: true)
+                        Button("Đóng", action: close).secondaryStyle().padding(.top, 8)
                     default:  // đang hỏi tài khoản hoặc chứng chỉ ở hộp phía trên
                         EmptyView()
                     }

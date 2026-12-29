@@ -227,7 +227,19 @@ async def look(shots=None):
                 assert r.status == 200 and img.size == (1280, 720) and near(np.array(img).astype(int), 640, 360, (200, 90, 30)), (r.status, img.size)
             async with http.get(url, ssl=False) as r:
                 assert r.status == 401, r.status
-        print("hình nền: đúng, chỉ đưa cho thiết bị đã đăng nhập")
+            # desktop ẩn của bài thử không chụp được màn hình, y như lúc PC khoá: PC phải giữ phiên và nói lý do
+            async with http.ws_connect(f"https://127.0.0.1:{app.port}/ws", ssl=False) as s:
+                await s.send_json({"token": "d" * 64})
+                assert (await s.receive_json())["t"] == "hello"
+                why, end = [], time.time() + 2.5
+                while time.time() < end:
+                    await s.send_json({"t": "ping", "c": 1})
+                    m = await s.receive(5)
+                    assert m.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY), f"PC bỏ phiên khi chưa chụp được màn hình: {m}"
+                    why += ["có hình"] if m.type == aiohttp.WSMsgType.BINARY else [json.loads(m.data).get("dark", "")]
+                    await asyncio.sleep(.1)
+                assert "PC đang khoá" in why[-1] or "có hình" in why, why[-1]
+        print("hình nền: đúng, chỉ đưa cho thiết bị đã đăng nhập; chưa chụp được màn hình thì giữ phiên")
         save("pc_empty", app.main)
         # đăng nhập: địa chỉ sai, mật khẩu sai, rồi đúng
         app.cmd(app.main, ID_PCADD)
@@ -267,6 +279,15 @@ async def look(shots=None):
             save(f"view_{rot * 90}", app.view())
             app.cmd(app.view(), ID_VROT)
         print("xoay: hình và chuột đúng cả 4 chiều")
+
+        # PC kia khoá màn hình: nói lý do thay cho hình đứng im; mở khoá thì hình hiện lại
+        pc.hold, pc.dark = True, "PC đang khoá hoặc Windows đang hỏi quyền quản trị. Mở khoá hay trả lời ngay trên PC, hình sẽ tự hiện lại."
+        await until(lambda: not app.video(), "cất hình khi PC kia khoá")
+        await until(lambda: (shot(app.view()) > 200).all(2).sum() > 200, "chữ nói lý do")
+        save("view_dark", app.view())
+        pc.hold, pc.dark = False, None
+        assert await until(app.video, "hình hiện lại khi mở khoá") == video
+        print("PC kia khoá màn hình: nói lý do, mở khoá thì có hình lại")
 
         # nút chuột, cuộn, phím; phím tắt không lọt sang PC kia; mất focus thì thả phím đang giữ
         await drain(pc)

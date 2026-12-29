@@ -201,6 +201,7 @@ struct Capture {
     int w = 0, h = 0;           // cỡ hình như người dùng nhìn thấy (đã xoay)
     int tw = 0, th = 0, rot = 0;  // cỡ hình DXGI trả về và số lần 90 độ phải xoay
     int idx = 0, outs = 0;      // đang chụp màn hình thứ mấy trên tổng số
+    HRESULT err = S_OK;         // lần init hỏng gần nhất vì sao
     std::vector<uint8_t> bgra;  // khung gần nhất, stride w*4
     std::vector<uint8_t> shape, saved;
     DXGI_OUTDUPL_POINTER_SHAPE_INFO si{};
@@ -230,13 +231,13 @@ struct Capture {
             bool pa = !a.left && !a.top, pb = !b.left && !b.top;
             return pa != pb ? pa : a.left < b.left;
         });
-        if (all.empty()) return false;
         outs = (int)all.size(), idx = disp >= 0 && disp < outs ? disp : 0;
+        if (all.empty()) return false;
         auto& [ad, out] = all[idx];
         ComPtr<IDXGIOutput1> o1;
-        if (FAILED(out.As(&o1)) ||
-            FAILED(D3D11CreateDevice(ad.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx)) ||
-            FAILED(o1->DuplicateOutput(dev.Get(), &dup)))
+        if (FAILED(err = out.As(&o1)) ||
+            FAILED(err = D3D11CreateDevice(ad.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx)) ||
+            FAILED(err = o1->DuplicateOutput(dev.Get(), &dup)))
             return false;
         DXGI_OUTPUT_DESC od;
         out->GetDesc(&od);
@@ -252,6 +253,7 @@ struct Capture {
     int grab(UINT timeout_ms) {
         DXGI_OUTDUPL_FRAME_INFO fi;
         ComPtr<IDXGIResource> res;
+        if (!dup) return -1;  // init chưa được
         HRESULT hr = dup->AcquireNextFrame(timeout_ms, &fi, &res);
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) return 0;
         if (FAILED(hr)) return -1;
@@ -2937,24 +2939,37 @@ struct Session {
         if (!getpeername(s, (sockaddr*)&a, &n) && inet_ntop(AF_INET, &a.sin_addr, b, sizeof b)) peer = b;
     }
 
-    // Một lượt phát với cài đặt hiện tại; trả về khi dừng, khi đổi cài đặt (restart) hoặc lỗi.
+    std::atomic<const char*> dark{nullptr};  // vì sao chưa chụp được màn hình: máy xem nhận trong pong và hiện nguyên văn
+    // Windows không cho app thường chụp màn hình khoá và hộp hỏi quyền quản trị. Giữ phiên, thử lại tới khi có hình.
+    bool see(Capture& cap, int want) {
+        bool ok = cap.init(want);
+        const char* why = ok ? nullptr
+            : !cap.outs ? "PC không có màn hình nào đang bật. Bật màn hình của PC, hình sẽ tự hiện lại."
+            : cap.err == E_ACCESSDENIED || cap.err == DXGI_ERROR_SESSION_DISCONNECTED
+                ? "PC đang khoá hoặc Windows đang hỏi quyền quản trị. Mở khoá hay trả lời ngay trên PC, hình sẽ tự hiện lại."
+                : "PC chưa chụp được màn hình của nó và đang thử lại. Mở Remote Desk trên PC, xem nhật ký ở trang Khác.";
+        if (why != dark.exchange(why) && why) logf("Chưa chụp được màn hình (0x%08lX): %s", (unsigned long)cap.err, why);
+        if (!ok) Sleep(500);
+        return ok;
+    }
+    // Một lượt phát với cài đặt hiện tại; trả về khi dừng, khi đổi cài đặt (restart), khi chưa chụp được màn hình hoặc lỗi.
     void stream_once() {
         Capture cap;
         Encoder enc;
         int fps = g_fps, mbps = g_mbps, width = g_width, want = disp >= 0 ? disp.load() : g_disp.load();
-        if (!cap.init(want)) { logf("Không chụp được màn hình (DXGI)"); stop = true; return; }
+        if (!see(cap, want)) return;
         if (want > 0 && !cap.desk.left && !cap.desk.top)
             logf("Không có màn hình %d nên phát màn hình chính. Muốn TV là màn hình phụ thì cài driver màn hình ảo (xem trang Chất lượng hình)", want + 1);
         else if (want > 0) SetCursorPos((cap.desk.left + cap.desk.right) / 2, (cap.desk.top + cap.desk.bottom) / 2);  // chuột sang màn hình đó
 
-        if (!match && !moded.empty()) { restore_mode(); Sleep(300); if (!cap.init(want)) { stop = true; return; } }
+        if (!match && !moded.empty()) { restore_mode(); Sleep(300); if (!see(cap, want)) return; }
         if (match && fitw > 0 && moded.empty()) {
             string md = set_mode(cap.name, fitw, fith);
             if (!md.empty()) {
                 moded = cap.name;
                 logf("Tạm đổi màn hình PC sang %s cho khớp TV (hết phiên thì trả lại)", md.c_str());
                 Sleep(300);
-                if (!cap.init(want)) { stop = true; return; }
+                if (!see(cap, want)) return;
             } else if (cap.w != fitw || cap.h != fith) logf("Màn hình PC không có chế độ hợp với TV %dx%d, giữ nguyên", fitw.load(), fith.load());
         }
         int dw, dh;
@@ -2991,7 +3006,13 @@ struct Session {
             bool dirty = true;
             while (!stop && !restart) {
                 int r = cap.grab((UINT)(period.count() / 2000 + 1));
-                if (r < 0) { Sleep(100); if (!cap.init(want)) Sleep(500); dirty = true; continue; }  // UAC, đổi độ phân giải...
+                if (r < 0) {  // khoá máy, hộp hỏi quyền, đổi độ phân giải...
+                    Sleep(100);
+                    RECT was = cap.desk;
+                    if (see(cap, want) && !EqualRect(&was, &cap.desk)) restart = true;  // cỡ hay vị trí khác: tính lại hình và chỗ bấm chuột
+                    dirty = true;
+                    continue;
+                }
                 dirty |= r > 0;
                 bool key = want_key.load();  // xin khung khoá khi màn hình đứng yên: mã hoá lại hình cuối
                 // Nhận sớm tới 1/4 nhịp rồi dời hạn theo lịch: game 64 khung/s mà đòi đủ 16,7 ms mỗi khung thì khung đến
@@ -3245,6 +3266,8 @@ struct Session {
             return;
         }
         auth_ok(peer);
+        DWORD to = 120000;  // máy xem báo nhịp mỗi giây (trang web ở thẻ ẩn: mỗi phút); im lâu hơn là đã mất mạng, để PC còn được ngủ
+        setsockopt(t.s, SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof to);
         if (!local && issued.empty()) logf("Thiết bị đã đăng nhập vào từ Internet (%s)", peer.c_str());
         string udpj;  // khoá đường hình UDP: chỉ gửi trong TLS, mới cho mỗi phiên
         if (udp_want) {
@@ -3273,11 +3296,13 @@ struct Session {
             if (ty == "key") want_key = true;
             else if (ty == "ping") {
                 size_t p = jfind(m, "c"), q = p == string::npos ? p : m.find_first_not_of("-0123456789.eE+", p);
+                const char* why = dark;
                 std::lock_guard g(info_mu);
                 ws_send(t, 1, R"({"t":"pong","c":)" + (p == string::npos ? string("0") : m.substr(p, q - p)) + R"(,"enc":")" +
                                   jesc(enc_name) + R"(","size":[)" + std::to_string(vw) + "," + std::to_string(vh) + R"(],"q":[)" +
                                   std::to_string(g_width) + "," + std::to_string(g_fps) + "," + std::to_string(g_mbps) + "," +
-                                  (g_hevc ? "1" : "0") + R"(],"disp":[)" + std::to_string(vdisp) + "," + std::to_string(vouts) + "]}");
+                                  (g_hevc ? "1" : "0") + R"(],"disp":[)" + std::to_string(vdisp) + "," + std::to_string(vouts) + "]" +
+                                  (why ? string(R"(,"dark":")") + why + "\"" : "") + "}");
             } else if (ty == "quality") {  // iPhone đổi chất lượng: giá trị bất kỳ trong khoảng cho phép
                 const char* key[] = {"w", "fps", "mbps", "hevc"};
                 for (int grp = 0; grp < 4; grp++) {
@@ -3494,6 +3519,8 @@ static void client_thread(SOCKET s) {
     // việc gửi bị chặn sớm và bitrate tự hạ. 256 KB vẫn đủ ~40 Mbps ở ping 50 ms.
     int sndbuf = 256 * 1024;
     setsockopt(s, SOL_SOCKET, SO_SNDBUF, (char*)&sndbuf, sizeof sndbuf);
+    to = 15000;  // gọi tới rồi im (dò cổng, máy mất mạng) thì bỏ, không giữ luồng mãi; vào được phiên rồi thì run() nới ra
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof to);
     {
         Session ss(s);
         ss.run();
@@ -5141,7 +5168,7 @@ static void unrotate(double& x, double& y, int rot) {
 }
 
 #define WM_APP_VIEW (WM_APP + 4)  // luồng mạng báo cửa sổ điều khiển PC: wParam là VM_*
-enum { VM_OPEN, VM_LIVE, VM_LOST, VM_END };
+enum { VM_OPEN, VM_LIVE, VM_DARK, VM_LOST, VM_END };
 enum { VE_RETRY, VE_FAIL, VE_LOGIN, VE_CERT };  // phiên kết thúc: tự nối lại / báo lỗi / hỏi tài khoản / hỏi tin chứng chỉ mới
 constexpr int VIEW_BAR = 44, VIEW_MIN = 640;  // thanh công cụ: cao, và rộng tối thiểu để đủ nút
 struct View : std::enable_shared_from_this<View> {
@@ -5167,7 +5194,7 @@ struct View : std::enable_shared_from_this<View> {
     std::condition_variable qc;
     std::deque<Out> out;
     // của luồng giao diện
-    bool full = false, bar = true, game = false;
+    bool full = false, bar = true, game = false, seen = false;  // seen: đã có hình
     std::wstring mbps = L"0";
     ULONGLONG bar_until = 0;      // toàn màn hình: giữ thanh công cụ tới lúc này cho kịp đọc
     WINDOWPLACEMENT wp{};
@@ -5400,7 +5427,7 @@ static int view_session(View& v, std::wstring& why, bool was_live) {
         }
     });
     int op = 0, end = VE_RETRY;
-    string m;
+    string m, dark;  // dark: PC kia nói vì sao chưa có hình
     // Hình tới bằng hai đường: luồng này (TCP) và luồng của UdpVideo. PC đổi đường thì bắt đầu lại bằng khung khoá.
     std::mutex fm;  // các biến dưới
     int bad = 0;
@@ -5482,6 +5509,9 @@ static int view_session(View& v, std::wstring& why, bool was_live) {
             int sz[2] = {};
             ints("size", sz, 2), ints("q", v.q, 4), ints("disp", v.disp, 2);
             v.vw = sz[0], v.vh = sz[1];
+            string why;
+            jstr(m, "dark", why);
+            if (why != dark) dark = why, v.status = why.empty() ? L"Đang kết nối…" : wide(why), PostMessageW(v.hwnd, WM_APP_VIEW, VM_DARK, !why.empty());
         } else if (ty == "clip") {
             if (g_clip) clip_recv(m);
         } else if (ty == "file") {  // PC kia gửi file sang: tải về ở luồng riêng
@@ -5975,12 +6005,19 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             DragAcceptFiles(x, TRUE);  // kéo file thả vào hình: gửi sang PC kia
             v->play.rot = v->rot;
             bool ok = v->play.open(x);
-            v->video = x;
+            v->video = x, v->seen = false;
             if (old) DestroyWindow(old);
             view_layout(*v);
             return ok;
         }
+        if (wp == VM_DARK) {  // PC kia không cho chụp màn hình: cất hình cuối, hiện lý do; có lại thì hiện hình
+            ShowWindow(v->video, lp || !v->seen ? SW_HIDE : SW_SHOWNA);
+            if (!lp && GetForegroundWindow() == h) SetFocus(v->video);
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
         if (wp == VM_LIVE) {
+            v->seen = true;
             view_title(*v);
             view_fit(*v);
             v->play.redraw();
@@ -7097,7 +7134,8 @@ static int self_test() {
                 CoUninitialize();
             });
             Speaker sp;
-            Sleep(150);
+            Sleep(400);
+            bool busy = got.size();  // người dùng đang nghe nhạc, xem phim: tiếng đó lẫn vào nên không so được
             for (int k = 0; k < 80; k++, Sleep(9)) {
                 int16_t b[960];
                 for (int i = 0; i < 480; i++) b[i * 2] = b[i * 2 + 1] = (int16_t)lround(60 * sin(2 * 3.14159265358979 * 19000 * (k * 480 + i) / 48000));
@@ -7108,7 +7146,7 @@ static int self_test() {
             for (int k = 0; k < 30; k++, Sleep(9)) sp.play(string(1920, '\0').data(), 1920);  // loa vẫn chạy nhưng không có tiếng: phải thôi gửi
             stop = true;
             cap.join();
-            CHECK(got.size() < loud + 9600 * 4);
+            CHECK(busy || got.size() < loud + 9600 * 4);
             got.resize(loud);
             auto level = [&](double f) {  // Goertzel trên kênh trái
                 double c = 2 * cos(2 * 3.14159265358979 * f / 48000), a = 0, b = 0;
@@ -7121,8 +7159,8 @@ static int self_test() {
             };
             CHECK(got.size() > 48000 * 4 / 2);
             double hit = level(19000), miss = level(17500);
-            printf("tiếng: loa -> loopback %.1f giây, 19 kHz %.1f, nền %.2f\n", got.size() / 192000.0, hit, miss);
-            CHECK(hit > 5 && hit > 10 * miss);
+            printf("tiếng: loa -> loopback %.1f giây, 19 kHz %.1f, nền %.2f%s\n", got.size() / 192000.0, hit, miss, busy ? " (máy đang phát tiếng khác, không so)" : "");
+            CHECK(busy || (hit > 5 && hit > 10 * miss));
         }
     }
     // Chụp màn hình (chỉ đọc)
@@ -7164,6 +7202,7 @@ static int self_test() {
         for (int i = 0; i < 60; i++) go([&](int a, string b) { ran += a + (int)b.size(); }, 1, string("ab"));
         for (int i = 0; i < 400 && (ran < 180 || handles() > had + 20); i++) Sleep(5);
         CHECK(ran == 180 && handles() <= had + 20);
+        CHECK(Capture().grab(1) == -1);  // khoá máy giữa lúc phát: init hỏng rồi mà vẫn bị gọi grab, từng làm sập app
         string used, m, hash;
         bool ok = false;
         SOCKET s = connect_any({"127.0.0.1:1", "127.0.0.1:" + std::to_string(ntohs(a.sin_port))}, used, 2000);

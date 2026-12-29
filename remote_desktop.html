@@ -105,7 +105,7 @@ function help(html) { $('#helpBody').innerHTML = html; $('#help').style.display 
 const again = (name = 'Thử lại') => `<button class="main" onclick="location.reload()">${name}</button>`;
 
 // ---------- Video: WebCodecs, giải mã phần cứng, không đệm (giống Moonlight) ----------
-let ws, dec, ts = 0, needKey = true, frames = 0, rtt = 0, enc = '', q = null, disp = [0, 1], bye = false, clip = '';  // q: [rộng, khung/s, Mbps, HEVC] PC đang dùng; disp: [màn hình đang phát, tổng số]
+let ws, dec, ts = 0, needKey = true, frames = 0, rtt = 0, enc = '', q = null, disp = [0, 1], bye = false, clip = '', dark = '';  // q: [rộng, khung/s, Mbps, HEVC] PC đang dùng; disp: [màn hình đang phát, tổng số]
 function codecFromSps(d) {
   for (let i = 0; i + 7 < d.length; i++)
     if (d[i] === 0 && d[i + 1] === 0 && d[i + 2] === 1 && (d[i + 3] & 31) === 7)
@@ -192,6 +192,11 @@ function login() {
   help('');
   connect();
 }
+// PC chưa chụp được màn hình của nó (đang khoá, hỏi quyền quản trị): hiện lý do PC báo thay cho hình đứng im
+function unseen(why) {
+  help((dark = why) && '<h1>Chưa thấy được màn hình PC</h1><p id="why"></p>');
+  if (why) $('#why').textContent = why;
+}
 function connect() {
   if (!window.VideoDecoder) return help('<h1>Trình duyệt này không phát được hình</h1>' + (window.isSecureContext
     ? '<p>Cần iOS 16.4 trở lên, hoặc Chrome, Edge bản mới.</p>'
@@ -211,9 +216,9 @@ function connect() {
     if (m.t === 'badlogin') { store.set('token', ''); cred = null; showLogin('Sai tên đăng nhập hoặc mật khẩu.'); }
     if (m.t === 'noaccount') help('<h1>PC chưa có tài khoản</h1><p>Mở Remote Desk trên PC và bấm "Tạo tài khoản".</p>' + again());
     if (m.t === 'locked') help('<h1>PC tạm khoá đăng nhập</h1><p>Đã nhập sai quá nhiều lần. Đợi vài phút rồi thử lại.</p>' + again());
-    if (m.t === 'hello') { if (m.name) document.title = m.name; if (m.token) store.set('token', m.token); cred = null; help(''); document.body.classList.add('live'); needKey = true; keymap = m.keymap || keymap; renderKeys(); }
+    if (m.t === 'hello') { if (m.name) document.title = m.name; if (m.token) store.set('token', m.token); cred = null; help(dark = ''); document.body.classList.add('live'); needKey = true; keymap = m.keymap || keymap; renderKeys(); }
     if (m.t === 'clip') { clip = m.s; navigator.clipboard?.writeText(m.s).catch(() => {}); }  // vừa chép chữ trên PC kia
-    if (m.t === 'pong') { rtt = performance.now() - m.c; enc = `${m.size[0]}×${m.size[1]} ${/HEVC|265/.test(m.enc) ? 'HEVC' : 'H.264'}`; q = m.q; disp = m.disp || disp; }
+    if (m.t === 'pong') { rtt = performance.now() - m.c; enc = `${m.size[0]}×${m.size[1]} ${/HEVC|265/.test(m.enc) ? 'HEVC' : 'H.264'}`; q = m.q; disp = m.disp || disp; if ((m.dark || '') !== dark) unseen(m.dark || ''); }
   };
   ws.onclose = e => {
     if (dec && dec.state !== 'closed') dec.close(); dec = null;

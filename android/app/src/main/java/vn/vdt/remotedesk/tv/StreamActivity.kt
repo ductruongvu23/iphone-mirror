@@ -73,6 +73,7 @@ class StreamActivity : Activity() {
     private var trigKey = IntArray(2)
     private var lastPad = ""
     private var libraryShown = false
+    private var dark = ""  // vì sao PC chưa có hình (đang khoá, hỏi quyền quản trị), do PC báo
     private var padMouse = true  // tay cầm làm chuột (desktop) hay tay cầm Xbox (game)
     private var mouseAcc = FloatArray(3)
     private var q = intArrayOf(-1, -1, -1, -1)  // chất lượng PC báo trong pong: độ phân giải, khung/s, Mbps, HEVC
@@ -262,6 +263,7 @@ class StreamActivity : Activity() {
                 m.optString("name").takeIf { it.isNotEmpty() }?.let { name = it; prefs.edit().putString("name:$addr", it).apply() }  // màn đầu hiện tên thay cho IP
                 pass = ""  // đã có khoá thiết bị: không giữ mật khẩu nữa
                 live = true
+                dark = ""
                 stage.visibility = View.GONE
                 if (!libraryShown && lastPad.isEmpty() && InputDevice.getDeviceIds().any { InputDevice.getDevice(it)?.let(::isPad) == true })
                     showLibrary()  // có tay cầm: vào thẳng màn chọn game như Steam Big Picture
@@ -282,10 +284,14 @@ class StreamActivity : Activity() {
                     val now = IntArray(4) { a.optInt(it, -1) }
                     if (SystemClock.elapsedRealtime() > qHold && !now.contentEquals(q)) { q = now; if (libraryShown) fillSettings() }
                 }
+                m.optString("dark").let { if (it != dark) { dark = it; cover() } }
                 if (libraryShown) showInfo()
             }
         }
     }
+
+    /** Lý do chưa có hình phủ lên màn, trừ lúc mở menu: vẫn phải ngắt kết nối hay đổi màn hình được. */
+    private fun cover() { if (dark.isEmpty() || libraryShown) stage.visibility = View.GONE else show(dark) }
     private var lastPing = 0L
     private var vsize = 0 to 0
 
@@ -456,6 +462,7 @@ class StreamActivity : Activity() {
     private fun showLibrary() {
         libraryShown = true
         library.visibility = View.VISIBLE
+        cover()
         video.releasePointerCapture()  // chuột cắm vào TV bấm được trong menu
         video.isFocusable = false  // PC 16:10: khung hình hẹp hơn màn, bấm sang trái từng nhảy vào khung hình phía sau menu
         menuTitle.text = name
@@ -534,6 +541,7 @@ class StreamActivity : Activity() {
     private fun hideLibrary() {
         libraryShown = false
         library.visibility = View.GONE
+        if (live) cover()
         video.isFocusableInTouchMode = true  // kèm luôn isFocusable
         video.requestFocus()
         video.requestPointerCapture()

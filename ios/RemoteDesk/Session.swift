@@ -200,6 +200,7 @@ enum StreamState: Equatable {
 /// Một phiên điều khiển: WebSocket (wss) tới remote_host.exe, nhận hình, gửi chuột/phím/keymap.
 final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSocketDelegate {
     @Published var state = StreamState.connecting
+    @Published var dark: String?  // vì sao PC chưa có hình (đang khoá, hỏi quyền quản trị), do PC báo
     @Published var link = LinkStats()
     @Published var editing = false
     @Published var editIndex: Int?
@@ -521,13 +522,14 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
         guard let d = s.data(using: .utf8), let m = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
               let type = m["t"] as? String else { return }
         let c = m["c"] as? Double, e = m["enc"] as? String, sz = m["size"] as? [Int], addrs = m["addrs"] as? [String]
-        let fileID = m["id"] as? String, fileName = m["name"] as? String, q = m["q"] as? [Int], disp = m["disp"] as? [Int], text = m["s"] as? String
+        let fileID = m["id"] as? String, fileName = m["name"] as? String, q = m["q"] as? [Int], disp = m["disp"] as? [Int], text = m["s"] as? String, why = m["dark"] as? String
         if type == "hello", let tok = m["token"] as? String, tok.count == 64 { Keychain.set(host.address, tok) }  // vừa đăng nhập
         if type == "badlogin" { Keychain.delete(host.address) }  // khoá cũ bị thu hồi (PC đổi tài khoản / đăng xuất hết)
         DispatchQueue.main.async { [self] in
             switch type {
             case "hello":
                 state = .streaming
+                dark = nil
                 lock.locked {
                     if let h = seenHash { host.certHash = h; pinnedHash = h }
                     trustNext = false
@@ -555,6 +557,7 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
                 link.enc = e ?? ""
                 if let sz, sz.count == 2 { link.size = "\(sz[0])×\(sz[1])" }
                 if let disp, disp.count == 2 { display = disp }
+                if why != dark { dark = why }
                 if let q, q.count == 4, CACurrentMediaTime() > qualityHold {
                     let now = StreamQuality(width: q[0], fps: q[1], mbps: q[2], hevc: q[3] != 0)
                     if now != quality { quality = now }

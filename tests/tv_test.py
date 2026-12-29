@@ -170,6 +170,21 @@ async def steps(tv, apk):
     await tv.key("W")
     await until("phím W", lambda: sent(office, "k", keys="W", d=1) and sent(office, "k", keys="W", d=0))
 
+    # PC khoá màn hình: nói lý do thay cho hình đứng im, menu vẫn mở được
+    office.hold, office.dark = True, "PC đang khoá hoặc Windows đang hỏi quyền quản trị. Mở khoá hay trả lời ngay trên PC, hình sẽ tự hiện lại."
+    await tv.see("PC văn phòng", "PC đang khoá")
+    await tv.shot("pc_khoa")
+    await tv.key("BACK")
+    await asyncio.sleep(1)
+    await tv.shot("pc_khoa_menu")
+    await tv.key("BACK")
+    await tv.see("PC đang khoá")
+    office.hold, office.dark = False, None
+    await asyncio.sleep(2)
+    img = await tv.shot("mo_khoa")
+    assert max(abs(x - y) for x, y in zip(img.getpixel((60, 60)), COLORS["R"])) < 50, f"mở khoá mà hình chưa hiện lại: {img.getpixel((60, 60))}"
+    office.take()
+
     # menu trong phiên: game và chất lượng
     await tv.key("BACK")
     await until("hỏi danh sách game", lambda: sent(office, "games"))

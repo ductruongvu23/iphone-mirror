@@ -39,6 +39,7 @@ def h264_frame(order="RGBY"):
 class FakePC:
     def __init__(self, name="PC-THU"):
         self.name, self.gap = name, 0.05  # gap: giây giữa hai khung hình
+        self.dark = None  # PC nói vì sao chưa có hình (đang khoá màn hình...)
         self.msgs, self.auth, self.disps, self.socks, self.uploads = [], [], [0, 2], [], {}
         self.wall, self.asked = io.BytesIO(), 0  # hình nền một màu; số lần được hỏi
         Image.new("RGB", (1280, 720), (40, 160, 90)).save(self.wall, "JPEG", quality=95)
@@ -113,7 +114,8 @@ class FakePC:
         async for m in s:
             m = json.loads(m.data)
             if m["t"] == "ping":
-                await s.send_str(json.dumps({"t": "pong", "c": m["c"], "enc": "Giả", "size": [W, H], "q": [1600, 60, 20, 1], "disp": self.disps}))
+                await s.send_str(json.dumps({"t": "pong", "c": m["c"], "enc": "Giả", "size": [W, H], "q": [1600, 60, 20, 1], "disp": self.disps}
+                                            | ({"dark": self.dark} if self.dark else {})))
             else:
                 self.msgs.append(m)
         task.cancel()
@@ -338,6 +340,11 @@ async def main():
             await p.press(60, 600)
             assert pc.take() == [] and await p.js("!document.pointerLockElement"), "cú bấm đóng bảng không được lọt sang PC kia"
             print("máy tính: đổi chất lượng và màn hình đúng")
+            pc.hold, pc.dark = True, "PC đang khoá <b>thử</b>"
+            await p.until("$('#help').style.display==='flex' && $('#why').textContent.includes('khoá <b>thử')", "nói vì sao chưa có hình")
+            pc.hold, pc.dark = False, None
+            await p.until("$('#help').style.display==='none'", "hình hiện lại khi PC mở khoá")
+            print("máy tính: PC khoá màn hình thì nói lý do")
 
             # khoá chuột: di chuyển theo hướng nhìn thấy, phím tắt xoay không lọt sang PC kia, nhả chuột thì nhả phím
             await p.cmd("Input.dispatchMouseEvent", type="mouseMoved", x=600, y=400)
