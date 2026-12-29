@@ -344,6 +344,7 @@ async def look(shots=None):
         await until(lambda: size(video) == size(app.view()), "hình phủ cả màn")
         bar = lambda: any(u.IsWindowVisible(b) for b in windows(app.p.pid, "Button", app.view()))
         assert bar() and "Ctrl+Alt+Shift+F" in app.info(), app.info()
+        save("view_full", app.view())
         await until(lambda: not bar(), "thanh công cụ tự ẩn")
         app.cmd(app.view(), ID_VGAME)  # chuột game: không gửi vị trí con trỏ, thanh công cụ không hiện khi chạm mép trên
         await until(lambda: "Ctrl+Alt+Shift+M" in app.info(), "cách thả chuột")
