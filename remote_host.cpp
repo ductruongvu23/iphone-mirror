@@ -381,9 +381,12 @@ static void bgra_to_nv12(const uint8_t* src, int sw, int sh, uint8_t* dst, int d
 }
 
 // Khung phát vừa màn hình client (fw×fh, 0 = không biết): giữ tỉ lệ, không phóng to, cạnh chẵn cho encoder.
-static void fit_size(int sw, int sh, int width, int fw, int fh, int& dw, int& dh) {
+// most: cạnh dài nhất card đồ hoạ mã hoá được. Màn siêu rộng 5120 mà đòi H.264 thì NVENC từ chối, rơi về mã hoá bằng CPU, rất chậm.
+static void fit_size(int sw, int sh, int width, int fw, int fh, int& dw, int& dh, int most = 8192) {
     dw = std::min(width ? width : sw, sw), dh = (int)((int64_t)sh * dw / sw);
-    if (fw > 0 && fh > 0 && (dw > fw || dh > fh)) {
+    if (fw <= 0 || fh <= 0) fw = fh = most;
+    fw = std::min(fw, most), fh = std::min(fh, most);
+    if (dw > fw || dh > fh) {
         double s = std::min((double)fw / dw, (double)fh / dh);
         dw = (int)(dw * s), dh = (int)(dh * s);
     }
@@ -2942,15 +2945,14 @@ struct Session {
     std::atomic<const char*> dark{nullptr};  // vì sao chưa chụp được màn hình: máy xem nhận trong pong và hiện nguyên văn
     // Windows không cho app thường chụp màn hình khoá và hộp hỏi quyền quản trị. Giữ phiên, thử lại tới khi có hình.
     bool see(Capture& cap, int want) {
-        bool ok = cap.init(want);
-        const char* why = ok ? nullptr
-            : !cap.outs ? "PC không có màn hình nào đang bật. Bật màn hình của PC, hình sẽ tự hiện lại."
+        if (cap.init(want)) return true;
+        const char* why = !cap.outs ? "PC không có màn hình nào đang bật. Bật màn hình của PC, hình sẽ tự hiện lại."
             : cap.err == E_ACCESSDENIED || cap.err == DXGI_ERROR_SESSION_DISCONNECTED
                 ? "PC đang khoá hoặc Windows đang hỏi quyền quản trị. Mở khoá hay trả lời ngay trên PC, hình sẽ tự hiện lại."
                 : "PC chưa chụp được màn hình của nó và đang thử lại. Mở Remote Desk trên PC, xem nhật ký ở trang Khác.";
-        if (why != dark.exchange(why) && why) logf("Chưa chụp được màn hình (0x%08lX): %s", (unsigned long)cap.err, why);
-        if (!ok) Sleep(500);
-        return ok;
+        if (why != dark.exchange(why)) logf("Chưa chụp được màn hình (0x%08lX): %s", (unsigned long)cap.err, why);
+        Sleep(500);
+        return false;
     }
     // Một lượt phát với cài đặt hiện tại; trả về khi dừng, khi đổi cài đặt (restart), khi chưa chụp được màn hình hoặc lỗi.
     void stream_once() {
@@ -2973,14 +2975,19 @@ struct Session {
             } else if (cap.w != fitw || cap.h != fith) logf("Màn hình PC không có chế độ hợp với TV %dx%d, giữ nguyên", fitw.load(), fith.load());
         }
         int dw, dh;
-        fit_size(cap.w, cap.h, width, fitw, fith, dw, dh);
         bool want_hevc = g_hevc && client_hevc;
-        if (!enc.init(dw, dh, fps, mbps, 0, want_hevc) && !(want_hevc && enc.init(dw, dh, fps, mbps))) {
-            logf("Không mở được encoder");
-            stop = true;
+        auto open = [&](bool hevc) {
+            fit_size(cap.w, cap.h, width, fitw, fith, dw, dh, hevc ? 8192 : 4096);
+            return enc.init(dw, dh, fps, mbps, 0, hevc);
+        };
+        if (!(want_hevc && open(true)) && !open(false)) {
+            const char* why = "PC không mở được bộ mã hoá hình và đang thử lại. Chọn độ phân giải thấp hơn trong app trên PC, hoặc khởi động lại PC.";
+            if (why != dark.exchange(why)) logf("Không mở được encoder %dx%d", dw, dh);
+            Sleep(1000);
             return;
         }
         if (want_hevc && !enc.hevc) logf("Máy này không mã hoá được HEVC, dùng H.264");
+        dark = nullptr;
         {
             std::lock_guard g(info_mu);
             enc_name = enc.name, vw = dw, vh = dh, mon = cap.desk, vdisp = cap.idx, vouts = cap.outs;
@@ -3009,7 +3016,10 @@ struct Session {
                 if (r < 0) {  // khoá máy, hộp hỏi quyền, đổi độ phân giải...
                     Sleep(100);
                     RECT was = cap.desk;
-                    if (see(cap, want) && !EqualRect(&was, &cap.desk)) restart = true;  // cỡ hay vị trí khác: tính lại hình và chỗ bấm chuột
+                    if (see(cap, want)) {
+                        dark = nullptr;
+                        if (!EqualRect(&was, &cap.desk)) restart = true;  // cỡ hay vị trí khác: tính lại hình và chỗ bấm chuột
+                    }
                     dirty = true;
                     continue;
                 }
@@ -6805,6 +6815,10 @@ static int self_test() {
         CHECK(dw == 2560 && dh == 1440);
         fit_size(1920, 1080, 1280, 3840, 2160, dw, dh);
         CHECK(dw == 1280 && dh == 720);
+        fit_size(5120, 1440, 0, 0, 0, dw, dh, 4096);
+        CHECK(dw == 4096 && dh == 1152);
+        fit_size(5120, 1440, 0, 5120, 2160, dw, dh, 4096);
+        CHECK(dw == 4096 && dh == 1152);
         std::vector<Mode> ms{{1920, 1200, 144}, {1920, 1080, 60}, {1920, 1080, 144}, {1280, 720, 60}, {2560, 1440, 60}};
         CHECK(pick_mode(ms, 144, 1920, 1080) == 2);
         CHECK(pick_mode(ms, 144, 3840, 2160) == 4);  // TV 4K, PC không có 4K: lớn nhất cùng tỉ lệ

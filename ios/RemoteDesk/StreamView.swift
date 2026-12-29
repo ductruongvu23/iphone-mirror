@@ -31,6 +31,7 @@ final class StreamUIView: UIView, UIKeyInput {
         self.session = session
         super.init(frame: .zero)
         backgroundColor = .black
+        overrideUserInterfaceStyle = .dark  // nút nằm trên hình của PC: luôn tông tối như các nút nổi khác
         isMultipleTouchEnabled = true
         layer.addSublayer(session.renderer.layer)
     }
@@ -514,7 +515,9 @@ struct StreamView: View {
                 SideRails(session: session, width: bar, panel: { show(true) }, keyboard: { session.view?.toggleKeyboard() })
             }
             VStack(spacing: 8) {
-                if session.editing { editBar } else if !panel && bar == 0 { handle }  // bảng đang mở: nút mở bảng không ló ra cạnh bảng
+                if session.editing {
+                    if session.editIndex == nil { editBar }  // đang sửa một nút: tấm sửa nằm đè lên chỗ này
+                } else if !panel && bar == 0 { handle }  // bảng đang mở: nút mở bảng không ló ra cạnh bảng
                 if let tr = session.transfer {
                     TransferBadge(transfer: tr) { session.transfer = nil }
                 }
@@ -573,6 +576,11 @@ struct StreamView: View {
             if demo {
                 session.state = CommandLine.arguments.contains("--demo-lost") ? .failed("Không kết nối được tới PC.") : .streaming
                 session.link = LinkStats(fps: 60, ping: 12, mbps: 18.4, size: "1920×1080", enc: "NVIDIA HEVC", network: "Wi‑Fi")
+                DispatchQueue.main.async {  // hình mẫu thay cho hình của PC
+                    session.renderer.layer.backgroundColor = nil
+                    session.view?.layer.contents = pic?.cgImage
+                    session.view?.layer.contentsGravity = .resizeAspect
+                }
                 let a = CommandLine.arguments  // --demo-rails: dải đen hai bên; --demo-edit: đang sửa một nút
                 panel = !a.contains("--demo-rails") && !a.contains("--demo-edit")
                 if a.contains("--demo-edit") && !session.keymap.isEmpty {

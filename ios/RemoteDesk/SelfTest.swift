@@ -342,19 +342,19 @@ extension Walls {
     static func demo() {
         let skies: [(UInt32, UInt32, UInt32)] = [(0x1B1440, 0xC2578F, 0x2B1B52), (0x5B86C4, 0xFFE0B5, 0x2C3D6B)]
         for (a, c) in zip(["192.168.0.102:8443", "203.0.113.7:8443"], skies) {
-            let size = CGSize(width: 1280, height: 800)
+            let size = CGSize(width: 1280, height: 720)
             let img = UIGraphicsImageRenderer(size: size).image { r in
                 let sky = [UIColor(hex: c.0).cgColor, UIColor(hex: c.1).cgColor] as CFArray
-                r.cgContext.drawLinearGradient(CGGradient(colorsSpace: nil, colors: sky, locations: nil)!, start: .zero, end: CGPoint(x: 0, y: 800), options: [])
+                r.cgContext.drawLinearGradient(CGGradient(colorsSpace: nil, colors: sky, locations: nil)!, start: .zero, end: CGPoint(x: 0, y: 720), options: [])
                 for i in 0..<3 {
                     let p = UIBezierPath()
-                    p.move(to: CGPoint(x: 0, y: 800))
+                    p.move(to: CGPoint(x: 0, y: 720))
                     for x in stride(from: 0.0, through: 1280, by: 16) {
                         let turn: Double = x / 1280 * Double(5 + 2 * i) + Double(2 * i)
-                        let y: Double = 430 + 60 * sin(turn)
-                        p.addLine(to: CGPoint(x: x, y: y + Double(120 * i)))
+                        let y: Double = 390 + 55 * sin(turn)
+                        p.addLine(to: CGPoint(x: x, y: y + Double(105 * i)))
                     }
-                    p.addLine(to: CGPoint(x: 1280, y: 800))
+                    p.addLine(to: CGPoint(x: 1280, y: 720))
                     UIColor(hex: c.2, alpha: 0.5 + 0.25 * CGFloat(i)).setFill()
                     p.fill()
                 }
