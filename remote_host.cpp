@@ -67,6 +67,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <process.h>
 #include <utility>
 #include <condition_variable>
 #include <vector>
@@ -110,6 +111,16 @@ static void logf(const char* fmt, ...) {
     std::lock_guard g(g_logmu);
     g_logq.push_back(b);
     if (g_hwnd) PostMessageW(g_hwnd, WM_APP_LOG, 0, 0);
+}
+
+// Chạy f(a...) ở luồng riêng, không chờ. std::thread(...).detach() của winpthreads để rò một tay cầm mỗi luồng, mà app chạy hàng tuần và
+// mỗi lần thiết bị dò máy là một luồng. false: Windows không mở thêm luồng được.
+template <class F, class... A> static bool go(F f, A... a) {
+    auto* p = new auto([f = std::move(f), ... a = std::move(a)]() mutable { f(std::move(a)...); });
+    using Job = std::remove_pointer_t<decltype(p)>;
+    HANDLE h = (HANDLE)_beginthreadex(nullptr, 0, [](void* q) -> unsigned { return (*std::unique_ptr<Job>((Job*)q))(), 0; }, p, 0, nullptr);
+    if (!h) return delete p, false;
+    return CloseHandle(h), true;
 }
 
 static string read_file(const std::wstring& p) {
@@ -2788,11 +2799,11 @@ static bool launch_game(const string& id) {
     for (auto& x : list_games())
         if (x.id == id) {
             logf("Mở game \"%s\" theo yêu cầu của TV", x.name.c_str());
-            std::thread([u = x.uri] {
+            go([u = x.uri] {
                 CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
                 ShellExecuteW(nullptr, L"open", u.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 CoUninitialize();
-            }).detach();
+            });
             return true;
         }
     return false;
@@ -3954,7 +3965,7 @@ static Wall& wall_of(const string& key) {
     return w;
 }
 static void wall_load() {  // hình nền máy này: đọc ở luồng riêng vì ảnh 4K mất vài trăm ms
-    std::thread([] { wall_jpeg(), PostMessageW(g_hwnd, WM_APP_WALL, 0, 0); }).detach();
+    go([] { wall_jpeg(), PostMessageW(g_hwnd, WM_APP_WALL, 0, 0); });
 }
 static COLORREF hsb(double h, double s, double v) {
     auto f = [&](int n) { double k = fmod(n + h / 60, 6); return (int)(255 * (v - v * s * std::clamp(std::min(k, 4 - k), 0.0, 1.0))); };
@@ -4946,7 +4957,7 @@ static void vnc_open(const string& addr, const string& pass) {
     g_vnc = v;
     size_t c = addr.rfind(':');
     ShowWindow(hw, SW_SHOW);
-    std::thread(vnc_thread, v, addr.substr(0, c), c == string::npos ? 5901 : atoi(addr.c_str() + c + 1), pass).detach();
+    go(vnc_thread, v, addr.substr(0, c), c == string::npos ? 5901 : atoi(addr.c_str() + c + 1), pass);
 }
 
 // ---- Hộp địa chỉ iPhone (TrollVNC) ----
@@ -5102,8 +5113,8 @@ static SOCKET connect_any(const std::vector<string>& addrs, string& used, int ms
     };
     auto r = std::make_shared<Race>();
     r->left = addrs.size();
-    for (auto& a : addrs)
-        std::thread([r, a, ms] {
+    for (auto& a : addrs) {
+        bool ok = go([r, a, ms] {
             size_t c = a.rfind(':');
             SOCKET s = tcp_connect(a.substr(0, c), atoi(a.c_str() + c + 1), ms);
             std::lock_guard g(r->m);
@@ -5111,7 +5122,10 @@ static SOCKET connect_any(const std::vector<string>& addrs, string& used, int ms
             if (s != INVALID_SOCKET && r->used.empty()) r->s = s, r->used = a;
             else if (s != INVALID_SOCKET) closesocket(s);  // tới sau
             r->c.notify_all();
-        }).detach();
+        });
+        std::lock_guard g(r->m);
+        r->left -= !ok;
+    }
     std::unique_lock g(r->m);
     r->c.wait(g, [&] { return !r->used.empty() || !r->left; });
     used = r->used;
@@ -5445,7 +5459,7 @@ static int view_session(View& v, std::wstring& why, bool was_live) {
             v.pass.clear();
             remember_pc(v.snap());
             v.live = true;
-            std::thread(wall_fetch, v.snap()).detach();
+            go(wall_fetch, v.snap());
             logf("Đang điều khiển PC %s (%s)", utf8(v.who()).c_str(), used.c_str());
             if (size_t p = jfind(m, "udp"); p != string::npos && jstr(m.substr(p), "key", x) && jnum(m.substr(p), "sid", d)) {
                 BYTE key[32];
@@ -5472,7 +5486,7 @@ static int view_session(View& v, std::wstring& why, bool was_live) {
             if (g_clip) clip_recv(m);
         } else if (ty == "file") {  // PC kia gửi file sang: tải về ở luồng riêng
             string id, name;
-            if (auto me = v.weak_from_this().lock(); me && jstr(m, "id", id) && jstr(m, "name", name)) std::thread(view_download, me, id, name).detach();
+            if (auto me = v.weak_from_this().lock(); me && jstr(m, "id", id) && jstr(m, "name", name)) go(view_download, me, id, name);
         } else if (ty == "nopad") {
             view_note(v, L"PC kia chưa cài ViGEmBus nên chưa nhận được tay cầm");
         } else if (ty == "badlogin") {
@@ -5679,7 +5693,7 @@ static LRESULT CALLBACK video_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND: return 1;
     case WM_DROPFILES: {
         auto f = dropped((HDROP)wp);
-        if (v->live) std::thread(view_upload, v->shared_from_this(), f).detach();  // chưa đăng nhập xong thì chưa biết đúng PC kia
+        if (v->live) go(view_upload, v->shared_from_this(), f);  // chưa đăng nhập xong thì chưa biết đúng PC kia
         return 0;
     }
     case WM_PAINT: ValidateRect(h, nullptr), v->play.redraw(); return 0;
@@ -5874,10 +5888,10 @@ static void clip_changed() {  // clipboard máy này vừa đổi: gửi cho phi
     g_clip_last = s;
     string m = clip_msg(s);
     if (out) g_view->say(m);
-    if (in) std::thread([m] {  // gửi có thể chờ luồng hình
+    if (in) go([m] {  // gửi có thể chờ luồng hình
         std::lock_guard g(g_cmu);
         if (g_current && g_current->clip) ws_send(g_current->t, 1, m);
-    }).detach();
+    });
 }
 static void pc_connect(Pc pc, const wchar_t* err = nullptr);
 static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -6053,7 +6067,7 @@ static void view_open(const Pc& pc, const string& pass) {
     view_layout(*v);
     SetTimer(h, 1, 1000, nullptr);
     ShowWindow(h, g_test ? SW_SHOWNOACTIVATE : SW_SHOW);
-    std::thread(view_thread, v).detach();
+    go(view_thread, v);
 }
 
 // ---- Hộp đăng nhập PC khác ----
@@ -6197,7 +6211,7 @@ static void pc_probe_loop() {  // mở thử cổng từng PC đã lưu mỗi 10
                 std::lock_guard g(g_pcmu);
                 g_pcup[p.addrs] = s != INVALID_SOCKET;
             }
-            if (s != INVALID_SOCKET && !p.token.empty() && !p.cert.empty() && asked.insert(p.cert).second) std::thread(wall_fetch, p).detach();
+            if (s != INVALID_SOCKET && !p.token.empty() && !p.cert.empty() && asked.insert(p.cert).second) go(wall_fetch, p);
         }
         next = Clock::now() + std::chrono::seconds(10);
     }
@@ -6363,14 +6377,14 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             ddns_dialog();
         } else if (LOWORD(wp) == ID_SEND) {
             auto f = pick_files();
-            if (!f.empty()) std::thread(offer_files, f).detach();
+            if (!f.empty()) go(offer_files, f);
         } else if (LOWORD(wp) == ID_RECVDIR) {
             ShellExecuteW(h, L"open", recv_dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         } else if (LOWORD(wp) == ID_VNC) {
             vnc_dialog();
         } else if (LOWORD(wp) == ID_UPDATE) {  // bản zip/tự build: mở trang tải; bản đã cài: cập nhật ngay
-            if (latest_update().tag.empty()) std::thread(check_now).detach();
-            else if (installed_copy()) std::thread(update_now, latest_update()).detach();
+            if (latest_update().tag.empty()) go(check_now);
+            else if (installed_copy()) go(update_now, latest_update());
             else ShellExecuteW(h, L"open", RELEASES, nullptr, nullptr, SW_SHOWNORMAL);
         } else if (LOWORD(wp) == ID_FORGET) {
             if (MessageBoxW(h, L"Mọi iPhone, TV, trình duyệt đã ghép sẽ phải đăng nhập lại bằng mật khẩu, và phiên đang phát bị ngắt.",
@@ -6398,7 +6412,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_DROPFILES: {  // kéo file vào cửa sổ: gửi tới iPhone
-        std::thread(offer_files, dropped((HDROP)wp)).detach();
+        go(offer_files, dropped((HDROP)wp));
         return 0;
     }
     case WM_SETTINGCHANGE:
@@ -6529,7 +6543,7 @@ static void run_ui() {
     SetTimer(g_hwnd, 1, 1000, nullptr);
     DragAcceptFiles(g_hwnd, TRUE);
     if (!g_test) AddClipboardFormatListener(g_hwnd);
-    std::thread(pc_probe_loop).detach();
+    go(pc_probe_loop);
     if (g_test) SetWindowPos(g_hwnd, nullptr, GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 2000, 100, 0, 0,
                              SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     ShowWindow(g_hwnd, g_test ? SW_SHOWNOACTIVATE : SW_SHOW);
@@ -7144,6 +7158,12 @@ static int self_test() {
             }
             closesocket(s);
         });
+        auto handles = [] { DWORD n = 0; return GetProcessHandleCount(GetCurrentProcess(), &n), n; };  // luồng chạy xong không để rò tay cầm
+        std::atomic<int> ran{0};
+        DWORD had = handles();
+        for (int i = 0; i < 60; i++) go([&](int a, string b) { ran += a + (int)b.size(); }, 1, string("ab"));
+        for (int i = 0; i < 400 && (ran < 180 || handles() > had + 20); i++) Sleep(5);
+        CHECK(ran == 180 && handles() <= had + 20);
         string used, m, hash;
         bool ok = false;
         SOCKET s = connect_any({"127.0.0.1:1", "127.0.0.1:" + std::to_string(ntohs(a.sin_port))}, used, 2000);
@@ -7257,7 +7277,7 @@ int main(int argc, char** argv) {
     } else {
         int sb = 1 << 20;  // đủ chứa một khung khoá đang giãn ra
         setsockopt(g_udp, SOL_SOCKET, SO_SNDBUF, (char*)&sb, sizeof sb);
-        std::thread(udp_loop).detach();
+        go(udp_loop);
     }
     for (auto& ip : reachable_ips())
         logf("%s: https://%s:%d", is_tailscale(ip) ? "Tailscale (ở ngoài)" : "Safari trong mạng nhà", ip.c_str(), g_port);
@@ -7265,10 +7285,16 @@ int main(int argc, char** argv) {
         mdns_register();
         mdns_browse(L"_rfb._tcp.local", rfb_resolved, "Không dò được iPhone (TrollVNC) qua Bonjour; nhập địa chỉ bằng tay");
         mdns_browse(L"_remotedesk._tcp.local", pc_resolved, "Không dò được PC khác trong mạng; nhập địa chỉ bằng tay");
-        std::thread(remote_loop).detach();
-        std::thread(update_loop).detach();
+        go(remote_loop);
+        go(update_loop);
     }
-    std::thread([l] { for (SOCKET s; (s = accept(l, nullptr, nullptr)) != INVALID_SOCKET;) std::thread(client_thread, s).detach(); }).detach();
+    go([l] {
+        for (;;) {  // khách bỏ đi đúng lúc vừa gọi tới thì accept báo lỗi: nhận khách kế tiếp chứ không thôi nghe
+            SOCKET s = accept(l, nullptr, nullptr);
+            if (s == INVALID_SOCKET) Sleep(50);
+            else if (!go(client_thread, s)) closesocket(s);
+        }
+    });
     run_ui();
     ExitProcess(0);  // các phiên đang chạy dở: thoát luôn
 }
