@@ -1,10 +1,11 @@
 """Thử cửa sổ "Điều khiển PC khác" của remote_host.exe với PC giả của web_client_test.py.
 
-App chạy với --test: chỉ nghe 127.0.0.1, không quảng bá, cửa sổ nằm ngoài màn hình và không giành focus. Chuột phím giả bằng
-PostMessage thẳng vào cửa sổ đó, không đụng chuột phím thật.
+Mọi cửa sổ nằm trên một desktop Windows riêng, ẩn (xem hidden), nên không hiện gì và không giành focus của người đang dùng máy.
+App chạy với --test: chỉ nghe 127.0.0.1, không quảng bá, không đụng clipboard, tay cầm, loa thật. Chuột phím giả bằng PostMessage
+thẳng vào cửa sổ đó, không đụng chuột phím thật.
 Chạy: bash build_host.sh && python tests/pc_view_test.py [--shots thư_mục]
 """
-import asyncio, contextlib, ctypes, ctypes.wintypes as wt, functools, json, os, pathlib, shutil, struct, subprocess, sys, tempfile, time
+import asyncio, contextlib, ctypes, ctypes.wintypes as wt, functools, json, msvcrt, os, pathlib, shutil, struct, subprocess, sys, tempfile, time
 
 import numpy as np
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -15,8 +16,11 @@ u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 for f in (g.CreateCompatibleBitmap, g.CreateCompatibleDC, g.SelectObject, u.GetDC):
     f.restype = ctypes.c_void_p
 u.PostMessageW.argtypes = u.SendMessageW.argtypes = (wt.HWND, wt.UINT, ctypes.c_size_t, ctypes.c_ssize_t)
+u.SendMessageW.restype, u.GetSubMenu.restype, u.CreateDesktopW.restype = ctypes.c_ssize_t, wt.HMENU, wt.HANDLE
+u.GetMenuItemCount.argtypes, u.GetSubMenu.argtypes, u.GetMenuState.argtypes = [wt.HMENU], [wt.HMENU, ctypes.c_int], [wt.HMENU, wt.UINT, wt.UINT]
+u.GetMenuStringW.argtypes = [wt.HMENU, wt.UINT, wt.LPWSTR, ctypes.c_int, wt.UINT]
 WM_COMMAND, WM_SETTEXT, WM_CLOSE, WM_KILLFOCUS = 0x111, 0x0C, 0x10, 0x08
-ID_SAVE, ID_PCADD, ID_VROT, ID_VFULL, ID_VGAME, ID_VCLOSE, ID_VSOUND, ID_NAV, ID_PCGO = 104, 130, 131, 132, 133, 135, 136, 300, 400
+ID_SAVE, ID_PCADD, ID_VROT, ID_VFULL, ID_VGAME, ID_VQUAL, ID_VCLOSE, ID_VSOUND, ID_NAV, ID_PCGO = 104, 130, 131, 132, 133, 134, 135, 136, 300, 400
 
 
 def windows(pid, cls, parent=None):
@@ -65,6 +69,16 @@ def shot(h, whole=False):
     g.SelectObject(ctypes.c_void_p(m), ctypes.c_void_p(old))
     g.DeleteObject(ctypes.c_void_p(bmp)), g.DeleteDC(ctypes.c_void_p(m)), u.ReleaseDC(None, ctypes.c_void_p(dc))
     return a[:, :, 2::-1].astype(int)
+
+
+def menu_items(m):
+    """[(nhãn, đang chọn, [mục con])] của một menu đang mở; vạch ngăn có nhãn rỗng."""
+    out = []
+    for i in range(u.GetMenuItemCount(m)):
+        b, sub = ctypes.create_unicode_buffer(100), u.GetSubMenu(m, i)
+        u.GetMenuStringW(m, i, b, 100, 0x400)
+        out.append((b.value, bool(u.GetMenuState(m, i, 0x400) & 8), menu_items(sub) if sub else []))
+    return out
 
 
 async def until(f, what, secs=8):
@@ -182,6 +196,26 @@ class App:
     def info(self):  # thông số và tình hình gửi file: trên thanh công cụ, cửa sổ hẹp thì ở tiêu đề
         return " ".join(text(h) for h in [self.view(), *windows(self.p.pid, "Static", self.view())])
 
+    async def menu(self, *path, seen=None):
+        """Mở menu Chất lượng, đi bằng phím mũi tên tới mục có tên trong path rồi Enter (không có path thì Esc). Trả về các mục."""
+        self.cmd(self.view(), ID_VQUAL)
+        pop = (await until(lambda: windows(self.p.pid, "#32768"), "menu Chất lượng"))[0]
+        items = level = menu_items(u.SendMessageW(pop, 0x1E1, 0, 0))  # MN_GETHMENU
+        if seen:
+            await asyncio.sleep(0.3)
+            seen(pop)
+        press = lambda vk: u.PostMessageW(self.view(), 0x100, vk, 1)
+        for i, name in enumerate(path):
+            at = [t for t, *_ in level if t].index(name)
+            for _ in range(at + (i == 0)):  # menu con mở ra là mục đầu đã được chọn sẵn
+                press(0x28)
+            press(0x27 if i + 1 < len(path) else 0x0D)
+            level = next(sub for t, _, sub in level if t == name)
+        if not path:
+            press(0x1B)
+        await until(lambda: not windows(self.p.pid, "#32768"), "menu đóng")
+        return items
+
     def mouse(self, msg, x, y, wp=0):
         u.PostMessageW(self.video(), msg, wp, int(y) << 16 | int(x) & 0xFFFF)
 
@@ -192,7 +226,7 @@ class App:
 
 @contextlib.asynccontextmanager
 async def running(port):
-    """App chạy thử và PC giả. App không được giành focus của người đang dùng máy, dù chỉ một lúc."""
+    """App chạy thử và PC giả. Với --test, app không được tự kích hoạt cửa sổ của mình (giành focus), dù chỉ một lúc."""
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="rdview"))
     pc = FakePC()
     await pc.start(tmp)
@@ -200,11 +234,11 @@ async def running(port):
     stolen = []
 
     async def guard():
+        await app.start()
+        tid, info = u.GetWindowThreadProcessId(app.main, None), (ctypes.c_uint64 * 9)(72)  # GUITHREADINFO: [1] cửa sổ kích hoạt, [2] có focus
         while True:
-            pid, h = wt.DWORD(), u.GetForegroundWindow()
-            u.GetWindowThreadProcessId(h, ctypes.byref(pid))
-            if pid.value == app.p.pid:
-                stolen.append(text(h))
+            if u.GetGUIThreadInfo(tid, info) and (info[1] or info[2]):
+                stolen.append(text(info[1] or info[2]))
             await asyncio.sleep(0.01)
 
     watch = asyncio.create_task(guard())
@@ -335,6 +369,27 @@ async def look(shots=None):
             assert any(text(b) == "Tiếng: " + want for b in windows(app.p.pid, "Button", app.view()))
         print(f"tiếng: đúng từng mẫu trong {len(raw) / 48000:.1f} giây, bật/tắt đúng")
 
+        # menu Chất lượng: mở ra thì thả phím đang giữ, đánh dấu đúng mức đang dùng, chọn mục nào thì PC kia nhận đúng mục đó
+        on = lambda items: [t for t, checked, _ in items if checked]
+        clip, arrow = "Chép dán chung giữa hai máy", "Hiện thêm con trỏ của máy này (mạng trễ dễ nhắm hơn)"
+        await drain(pc)
+        app.key(0x57, True)
+        m = await app.menu(seen=lambda h: save("view_menu", h))
+        sub = {t: s for t, _, s in m if s}
+        assert [on(sub[t]) for t in ("Độ phân giải", "Khung hình", "Bitrate", "Màn hình")] == [[], ["60 khung/s"], ["20 Mbps"], ["Chính"]], m
+        assert on(m) == [clip] and [(k["keys"], k["d"]) for k in await drain(pc)] == [("W", 1), ("W", 0)]
+        for path, want in ((("Độ phân giải", "1440p"), {"w": 2560}), (("Độ phân giải", "Gốc"), {"w": 0}), (("Khung hình", "120 khung/s"), {"fps": 120}),
+                           (("Bitrate", "5 Mbps"), {"mbps": 5}), (("Màn hình", "Thứ 2"), {"disp": 1})):
+            await app.menu(*path)
+            assert (k := await drain(pc)) == [{"t": "quality", **want}], (path, k)
+        hides = lambda: u.SendMessageW(video, 0x20, video, 0x2000001)  # WM_SETCURSOR trong hình: 1 = giấu con trỏ của máy này
+        await app.menu(clip)
+        await app.menu(arrow)
+        assert await drain(pc) == [{"t": "clip", "on": 0}] and not hides()
+        assert on(await app.menu(clip)) == [arrow] and on(await app.menu(arrow)) == [clip, arrow]
+        assert await drain(pc) == [{"t": "clip", "on": 1}] and hides() and on(await app.menu()) == [clip]
+        print("menu Chất lượng: đúng")
+
 
 async def link(shots=None):
     """Chép dán, file, tay cầm, đường UDP, rớt mạng rồi nối lại. Cửa sổ xoay 90 độ suốt."""
@@ -452,6 +507,26 @@ async def main(shots=None):
     print("pc_view_test OK")
 
 
+def hidden(args):
+    """Chạy lại file này trên một desktop Windows riêng, ẩn; trả về mã thoát. subprocess không cho chọn desktop nên gọi thẳng CreateProcessW."""
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.WaitForSingleObject.argtypes, k.GetExitCodeProcess.argtypes = [wt.HANDLE, wt.DWORD], [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+    name = f"rdtest{os.getpid()}"
+    assert u.CreateDesktopW(name, None, None, 0, 0x10000000, None), ctypes.WinError()  # GENERIC_ALL; tự mất khi hết tiến trình dùng
+    out = [msvcrt.get_osfhandle(f) for f in (1, 2)]
+    for h in out:
+        os.set_handle_inheritable(h, True)
+    desk = ctypes.create_unicode_buffer("winsta0\\" + name)
+    si = struct.pack("I4xQQQ8I2H4xQQQQ", 104, 0, ctypes.addressof(desk), 0, *[0] * 7, 0x100, 0, 0, 0, 0, *out)  # STARTUPINFOW, STARTF_USESTDHANDLES
+    pi, code = (wt.HANDLE * 3)(), wt.DWORD(1)
+    cmd = ctypes.create_unicode_buffer(subprocess.list2cmdline([sys.executable, __file__, "--here", *args]))
+    assert k.CreateProcessW(None, cmd, None, None, True, 0, None, None, si, pi), ctypes.WinError(ctypes.get_last_error())
+    k.WaitForSingleObject(pi[0], 90000), k.GetExitCodeProcess(pi[0], ctypes.byref(code))
+    return code.value
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] != ["--here"]:
+        sys.exit(hidden(sys.argv[1:]))
     sys.stdout.reconfigure(encoding="utf-8")
-    asyncio.run(asyncio.wait_for(main(sys.argv[2] if sys.argv[1:2] == ["--shots"] else None), 75))
+    asyncio.run(asyncio.wait_for(main(sys.argv[3] if sys.argv[2:3] == ["--shots"] else None), 75))
