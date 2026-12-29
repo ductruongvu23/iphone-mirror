@@ -430,14 +430,33 @@ static string set_mode(const wchar_t* dev, int fw, int fh) {
 
 // ======================= Mã hoá HEVC / H.264 (Media Foundation) =======================
 struct Encoder {
+    ComPtr<IMFActivate> act;
     ComPtr<IMFTransform> mft;
     ComPtr<IMFMediaEventGenerator> gen;
     ComPtr<ICodecAPI> api;
     DWORD in_id = 0, out_id = 0, out_cb = 0;
-    bool async = false, provides = false, hevc = false;  // HEVC: cùng chất lượng tốn khoảng nửa bitrate so với H.264
+    bool async = false, provides = false, running = false, hevc = false;  // HEVC: cùng chất lượng tốn khoảng nửa bitrate so với H.264
     int w = 0, h = 0, fps = 0, need_input = 0, pending = 0;  // pending: khung đã đưa vào, chưa lấy gói ra
+    bool empties = false;  // từng trả hết gói (NVIDIA); có loại luôn giữ lại vài khung thì lúc đóng không chờ được
     string name, hdrs;
 
+    ~Encoder() { close(); }
+    // Mỗi khung đưa vào, driver NVIDIA có một việc chạy ở luồng riêng khi mã hoá xong. Thả bộ mã hoá (hay gửi COMMAND_DRAIN: nó giữ
+    // khoá trong lúc chờ) khi việc đó đang đợi khoá thì luồng kia dùng khoá đã huỷ, app sập ngay sau khi hết phiên. Nên lấy hết gói
+    // theo đường thường trước, rồi Shutdown (tài liệu MFT bất đồng bộ bắt buộc) và thả.
+    void close() {
+        std::vector<string> rest;
+        if (running) drain(rest, empties ? 2000 : 200);
+        if (empties && pending > 0) api.Detach(), gen.Detach(), mft.Detach(), act.Detach();  // card treo hay quá bận: bỏ lại còn hơn sập
+        if (mft) {
+            if (running) mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            ComPtr<IMFShutdown> sd;
+            if (SUCCEEDED(mft.As(&sd))) sd->Shutdown();
+            if (act) act->ShutdownObject();
+        }
+        api.Reset(), gen.Reset(), mft.Reset(), act.Reset();
+        running = empties = false, need_input = pending = 0, hdrs.clear();
+    }
     bool setv(const GUID& g, UINT v, VARTYPE vt = VT_UI4) {
         VARIANT var;
         VariantInit(&var);
@@ -445,7 +464,8 @@ struct Encoder {
         if (vt == VT_BOOL) var.boolVal = v ? VARIANT_TRUE : VARIANT_FALSE; else var.ulVal = v;
         return api && SUCCEEDED(api->SetValue(&g, &var));
     }
-    bool setup(IMFActivate* act, int mbps) {
+    bool setup(IMFActivate* a, int mbps) {
+        act = a;
         if (FAILED(act->ActivateObject(IID_PPV_ARGS(&mft)))) return false;
         WCHAR* fn = nullptr;
         UINT32 len;
@@ -494,7 +514,7 @@ struct Encoder {
         }
         mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
         mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-        return true;
+        return running = true;
     }
     void stream_info() {
         MFT_OUTPUT_STREAM_INFO osi{};
@@ -520,7 +540,7 @@ struct Encoder {
                     ok = encode(blank.data(), 0, true, o);
                     drain(o, 200);  // gói của khung thử bỏ đi tại đây, không để lẫn vào lượt phát đầu
                 }
-                if (!ok) { if (mft) acts[i]->ShutdownObject(); mft.Reset(), gen.Reset(), api.Reset(), need_input = 0, pending = 0, hdrs.clear(); }
+                if (!ok) close();
                 acts[i]->Release();
             }
             CoTaskMemFree(acts);
@@ -607,7 +627,7 @@ struct Encoder {
                 continue;
             }
             if (t == METransformNeedInput) need_input++;
-            else if (t == METransformHaveOutput) pull(out), pending--;
+            else if (t == METransformHaveOutput) pull(out), empties |= !--pending;
         }
     }
 };
@@ -2966,14 +2986,18 @@ struct Session {
     }
 
     std::atomic<const char*> dark{nullptr};  // vì sao chưa chụp được màn hình: máy xem nhận trong pong và hiện nguyên văn
+    static constexpr const char* SCREEN_OFF = "PC không có màn hình nào đang bật. Bật màn hình của PC, hình sẽ tự hiện lại.";
+    void blind(const Capture& cap, const char* why) {
+        if (why != dark.exchange(why)) logf("Chưa chụp được màn hình (0x%08lX): %s", (unsigned long)cap.err, why);
+    }
     // Windows không cho app thường chụp màn hình khoá và hộp hỏi quyền quản trị. Giữ phiên, thử lại tới khi có hình.
     bool see(Capture& cap, int want) {
         if (cap.init(want)) return true;
-        const char* why = !cap.outs ? "PC không có màn hình nào đang bật. Bật màn hình của PC, hình sẽ tự hiện lại."
+        const char* why = !cap.outs ? SCREEN_OFF
             : cap.err == E_ACCESSDENIED || cap.err == DXGI_ERROR_SESSION_DISCONNECTED
                 ? "PC đang khoá hoặc Windows đang hỏi quyền quản trị. Mở khoá hay trả lời ngay trên PC, hình sẽ tự hiện lại."
                 : "PC chưa chụp được màn hình của nó và đang thử lại. Mở Remote Desk trên PC, xem nhật ký ở trang Khác.";
-        if (why != dark.exchange(why)) logf("Chưa chụp được màn hình (0x%08lX): %s", (unsigned long)cap.err, why);
+        blind(cap, why);
         Sleep(500);
         return false;
     }
@@ -3032,7 +3056,7 @@ struct Session {
         bool ready = false;
         std::thread capt([&] {
             std::vector<uint8_t> buf(nvsz);
-            auto next = Clock::now();  // hạn khung kế theo lịch (giữ nhịp trung bình đúng fps)
+            auto next = Clock::now(), since = next;  // next: hạn khung kế theo lịch (giữ nhịp trung bình đúng fps); since: chờ khung đầu từ lúc nào
             bool dirty = true;
             while (!stop && !restart) {
                 int r = cap.grab((UINT)(period.count() / 2000 + 1));
@@ -3043,9 +3067,13 @@ struct Session {
                         dark = nullptr;
                         if (!EqualRect(&was, &cap.desk)) restart = true;  // cỡ hay vị trí khác: tính lại hình và chỗ bấm chuột
                     }
-                    dirty = true;
+                    dirty = true, since = Clock::now();
                     continue;
                 }
+                if (cap.bgra.empty()) {  // chưa có khung nào: PC để yên nên màn hình đã tắt, Windows thôi vẽ
+                    SetThreadExecutionState(ES_DISPLAY_REQUIRED);  // bật màn hình lên; kèm ES_CONTINUOUS như ở video() thì chỉ giữ sáng, không bật
+                    if (Clock::now() - since > std::chrono::seconds(3)) blind(cap, SCREEN_OFF);
+                } else if (dark == SCREEN_OFF) dark = nullptr;
                 dirty |= r > 0;
                 bool key = want_key.load();  // xin khung khoá khi màn hình đứng yên: mã hoá lại hình cuối
                 // Nhận sớm tới 1/4 nhịp rồi dời hạn theo lịch: game 64 khung/s mà đòi đủ 16,7 ms mỗi khung thì khung đến
@@ -3128,7 +3156,6 @@ struct Session {
             if (!send()) { stop = true; break; }
         }
         capt.join();
-        enc.mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
     }
 
     void video() {
@@ -6668,8 +6695,8 @@ static int self_test() {
             HDESK dk = CreateDesktopW(L"rdtest", nullptr, nullptr, 0, GENERIC_ALL, nullptr);
             std::thread([&] {
                 if (!dk || !SetThreadDesktop(dk)) return;
-                made = true;
                 g_hwnd = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+                made = clip_open() && CloseClipboard();  // máy đang khoá màn hình thì Windows không cho mở clipboard nào
                 clip_set("một\nhai\r\nba");
                 ok = clip_get() == "một\r\nhai\r\nba" && g_clip_last == "một\r\nhai\r\nba";
                 if (clip_open()) {  // mục của trình quản lý mật khẩu: không được đọc
@@ -6686,7 +6713,7 @@ static int self_test() {
         }
         if (ws) CloseWindowStation(ws);
         g_clip_last.clear();
-        if (!made) printf("chép dán: không tạo được window station riêng, bỏ qua\n");
+        if (!made) printf("chép dán: không mở được clipboard riêng (máy đang khoá màn hình?), bỏ qua\n");
         else CHECK(ok);
     }
     // Điều khiển: chỉ dựng INPUT, không gửi
@@ -6912,6 +6939,12 @@ static int self_test() {
         printf("encoder %s: %s, %zu gói, khoá ở %s\n", only == 1 ? "phần cứng" : "phần mềm", e.name.c_str(), o.size(),
                std::count(keys.begin() + 1, keys.end(), true) ? "khung ép" : "khung đầu");
         ok_enc++;
+        ComPtr<IMFShutdown> sd;  // đóng lúc còn khung đang làm: phải Shutdown trước khi thả, không thì driver còn chạy trên vùng nhớ đã trả
+        MFSHUTDOWN_STATUS st;
+        e.mft.As(&sd);
+        CHECK(e.encode(f.data(), 9, false, o) && (!sd || FAILED(sd->GetShutdownStatus(&st))));
+        e.close();
+        CHECK(!e.mft && (!sd || SUCCEEDED(sd->GetShutdownStatus(&st))));
     }
     CHECK(ok_enc > 0);
     {
@@ -7214,7 +7247,7 @@ static int self_test() {
     if (!can) printf("chụp màn hình: lỗi 0x%08lX, %d màn hình (đang khoá máy, hiện hộp UAC hay tắt màn hình thì không chụp được)\n", (unsigned long)cap.err, cap.outs);
     CHECK(can);
     int got = 0;
-    for (int i = 0; i < 20 && cap.bgra.empty(); i++) got = cap.grab(100);
+    for (int i = 0; i < 20 && cap.bgra.empty(); i++) SetThreadExecutionState(ES_DISPLAY_REQUIRED), got = cap.grab(100);  // màn hình đang tắt thì bật lên
     CHECK(got >= 0 && !cap.bgra.empty());
     cap.cursor(true);
     cap.cursor(false);
